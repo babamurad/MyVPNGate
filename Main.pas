@@ -1868,6 +1868,12 @@ begin
     ButtonSettings.Left - (Button3.Left + Button3.Width) - 20, Button3.Height);
   FQuickButton.Anchors := [akLeft, akTop, akRight]; // сжимается вместе с окном, не наезжая на кнопку настроек
   FQuickButton.OnClick := QuickButtonClick;
+  // Иконка-молния — 6-я картинка в ImageList1, в том же стиле, что и у
+  // остальных кнопок панели
+  FQuickButton.Images := ImageList1;
+  FQuickButton.ImageIndex := 5;
+  FQuickButton.ImageMargins.Left := 7;
+  FQuickButton.Cursor := crHandPoint;
   FQuickButton.Hint := 'Перебирает проверенные рабочие серверы с поддержкой SoftEther ' +
     '(с учётом фильтра по стране и «Только избранное»), от самого быстрого, ' +
     'пока какой-нибудь не подключится';
