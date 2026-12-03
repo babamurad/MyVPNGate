@@ -10,7 +10,7 @@ uses
   System.Net.URLClient, System.Net.HttpClient, System.Net.HttpClientComponent,
   Vcl.ComCtrls, System.ImageList, Vcl.ImgList, Vcl.Menus,
   System.Generics.Collections, System.IOUtils, Winapi.ShellAPI, System.IniFiles,
-  System.Win.Registry, System.JSON, Vcl.Imaging.pngimage, Vcl.Themes;
+  System.Win.Registry, System.JSON, Vcl.Imaging.pngimage, Vcl.Themes, System.DateUtils;
 
 type
   TForm1 = class; // Предварительное объявление
@@ -43,6 +43,8 @@ type
     FTempHostNames: TDictionary<string, string>; // IP -> полное имя хоста (xxx.opengw.net), нужно для SSTP
     FTempProtocols: TDictionary<string, Integer>; // IP -> флаги ProtoSoftEther/ProtoSstp со страницы vpngate.net
     FProtocolsLoaded: Boolean; // страницу удалось загрузить и разобрать — иначе прежние данные не трогаем
+    FPageServers: TStringList; // серверы со страницы vpngate.net (с SoftEther по TCP) — добавляются те, которых нет в API
+    FPageHostNames: TDictionary<string, string>;
     procedure UpdateUI;
   protected
     procedure Execute; override;
@@ -259,6 +261,9 @@ type
     FPingGraphBusy: Boolean;                    // Предыдущий замер ещё идёт — следующий тик пропускаем
     FPingGraphHost: string;                     // Что пинговать, пока VPN не подключён (настройка)
     FPingGraphSeconds: Integer;                 // Интервал замеров для графика, секунд (настройка)
+    FKeepServersHours: Integer;                 // Сколько часов хранить серверы, пропавшие из выдачи VPN Gate (0 — не хранить; настройка)
+    FCheckQueue: TStringList;                   // Очередь проверок доступности: "IP|порт|U" (U — UDP); см. PumpCheckQueue
+    FRunningChecks: Integer;                    // Сколько проверок идёт сейчас
     FContextRow: Integer;                      // Строка, по которой кликнули правой кнопкой (для контекстного меню)
     FSortColumn: Integer;                      // Текущая колонка сортировки (-1 — нет)
     FSortAscending: Boolean;                   // Направление текущей сортировки
@@ -290,6 +295,9 @@ type
     procedure SaveOvpnForRow(ARow: Integer);
     function LocateVpnCmd: string;
     procedure StartCheckForRow(ARow: Integer);
+    procedure PumpCheckQueue;
+    procedure CheckFinished;
+    procedure MergeFreshServers(Fresh: TStrings);
     procedure LoadHostNames;
     procedure SaveHostNames;
     procedure LoadServerProtocols;
@@ -488,6 +496,9 @@ const
   ServersUpdatedFile = 'servers_updated.txt'; // хранит дату/время последнего успешного обновления списка серверов
   AutoUpdateSettingsFile = 'autoupdate.ini';  // хранит настройки автообновления (включено/выключено, интервал)
   DefaultAutoUpdateMinutes = 30;
+  DefaultKeepServersHours = 24;
+  MaxKeepServersHours = 168; // неделя
+  MaxParallelChecks = 40;    // столько проверок доступности идёт одновременно, остальные ждут в очереди
   DefaultPingGraphHost = '108.177.14.100'; // адрес Google, отвечающий на ping (8.8.8.8 в некоторых сетях молчит)
   DefaultPingGraphSeconds = 3;
   MinPingGraphSeconds = 1;
@@ -692,13 +703,32 @@ end;
 // часть серверов принимает SoftEther только по UDP, а программа подключается
 // по TCP, поэтому ProtoSoftEther ставим только при наличии "TCP: ".
 // IP в строке — в <span style="font-size: 10pt;">. Возвращает число разобранных серверов.
-function ParseVpnGatePageProtocols(const Html: string; Dest: TDictionary<string, Integer>): Integer;
+// Текст после Marker (начиная с позиции From) до ближайшего '<' — '' если нет
+function TextAfter(const S, Marker: string; From: Integer = 1): string;
+var
+  P, E: Integer;
+begin
+  Result := '';
+  P := Pos(Marker, S, From);
+  if P = 0 then Exit;
+  Inc(P, Length(Marker));
+  E := Pos('<', S, P);
+  if E = 0 then E := Length(S) + 1;
+  Result := Trim(Copy(S, P, E - P));
+end;
+
+// Дополнительно (если ServerLines/HostNames не nil) собирает серверы, у
+// которых есть SoftEther по TCP, в том же формате строки, что и FMasterList
+// (IP,Порт,Страна,Пинг,Скорость,TCP,Ожидание), и их имена хостов. На странице
+// бывают серверы без OpenVPN — в API (/api/iphone/) их нет вовсе.
+function ParseVpnGatePageProtocols(const Html: string; Dest: TDictionary<string, Integer>;
+  ServerLines: TStrings = nil; HostNames: TDictionary<string, string> = nil): Integer;
 const
   RowStart = '<tr';
   IpMarker = '<span style="font-size: 10pt;">';
 var
-  RowPos, NextPos, IpPos, IpEnd, Flags, CellPos, CellEnd: Integer;
-  Row, IP: string;
+  RowPos, NextPos, IpPos, IpEnd, Flags, CellPos, CellEnd, P: Integer;
+  Row, IP, Cell, TcpPort, Country, HostName, PingStr, SpeedRaw, SpeedStr: string;
 begin
   Result := 0;
   RowPos := Pos(RowStart, Html);
@@ -722,17 +752,58 @@ begin
         if (IP <> '') and (Pos('.', IP) > 0) and CharInSet(IP[1], ['0'..'9']) then
         begin
           Flags := 0;
+          TcpPort := '';
           CellPos := Pos('howto_softether.aspx', Row);
           if CellPos > 0 then
           begin
             CellEnd := Pos('</td>', Row, CellPos);
             if CellEnd = 0 then CellEnd := Length(Row) + 1;
-            if Pos('TCP: ', Copy(Row, CellPos, CellEnd - CellPos)) > 0 then
-              Flags := Flags or ProtoSoftEther;
+            Cell := Copy(Row, CellPos, CellEnd - CellPos);
+            TcpPort := TextAfter(Cell, 'TCP: ');
+            if StrToIntDef(TcpPort, 0) > 0 then
+              Flags := Flags or ProtoSoftEther
+            else
+              TcpPort := '';
           end;
           if Pos('howto_sstp.aspx', Row) > 0 then Flags := Flags or ProtoSstp;
           Dest.AddOrSetValue(IP, Flags);
           Inc(Result);
+
+          if Assigned(ServerLines) and (TcpPort <> '') then
+          begin
+            // Страна — текст первой ячейки после флага: "...><br>Japan</td>"
+            Country := 'Unknown';
+            P := Pos('</td>', Row);
+            if P > 0 then
+            begin
+              Cell := Copy(Row, 1, P - 1);
+              Country := Trim(Copy(Cell, LastDelimiter('>', Cell) + 1, MaxInt));
+              if Country = '' then Country := 'Unknown';
+            end;
+            // Пинг: "Ping: <b>16 ms</b>"; скорость: "<span ...>179.32 Mbps</span>"
+            PingStr := TextAfter(Row, 'Ping: <b>');
+            PingStr := Trim(StringReplace(PingStr, 'ms', '', []));
+            if StrToIntDef(PingStr, -1) < 0 then PingStr := '-';
+            SpeedStr := '-';
+            P := Pos(' Mbps<', Row);
+            if P > 0 then
+            begin
+              SpeedRaw := Copy(Row, 1, P - 1);
+              SpeedRaw := StringReplace(Copy(SpeedRaw, LastDelimiter('>', SpeedRaw) + 1, MaxInt),
+                ',', '', [rfReplaceAll]); // "1,234.5" -> "1234.5"
+              // Тот же вид, что даёт API-разбор: целая часть и один знак после точки
+              if Pos('.', SpeedRaw) > 0 then
+                SpeedRaw := Copy(SpeedRaw, 1, Pos('.', SpeedRaw) + 1);
+              if (SpeedRaw <> '') and CharInSet(SpeedRaw[1], ['0'..'9']) then
+                SpeedStr := SpeedRaw;
+            end;
+            ServerLines.Add(IP + ',' + TcpPort + ',' + Country + ',' + PingStr + ',' +
+              SpeedStr + ',TCP,Ожидание');
+            // Имя хоста — первая надпись размером 9pt в строке (xxx.opengw.net)
+            HostName := TextAfter(Row, '<span style="font-size: 9pt;">');
+            if Assigned(HostNames) and (Pos('.opengw.net', HostName) > 0) then
+              HostNames.AddOrSetValue(IP, HostName);
+          end;
         end;
       end;
     end;
@@ -1654,6 +1725,9 @@ begin
       FForm.StringGrid1.Cells[7, R] := FStatus;
       Break;
     end;
+
+  // Освобождаем место в очереди проверок (см. TForm1.PumpCheckQueue)
+  FForm.CheckFinished;
 end;
 
 procedure TTCPCheckThread.Execute;
@@ -1762,6 +1836,8 @@ begin
   FCascadeAttemptIPs := nil;
   FCascadeRemaining := 0;
   FCascadeResults := TStringList.Create;
+  FCheckQueue := TStringList.Create;
+  FRunningChecks := 0;
 
   LoadFavorites;
 
@@ -1862,6 +1938,7 @@ begin
   FFavorites.Free;
   FCascadeAttemptIPs.Free;
   FCascadeResults.Free;
+  FCheckQueue.Free;
 end;
 
 // Application.OnMinimize срабатывает при сворачивании главного окна —
@@ -1973,6 +2050,7 @@ begin
   FAutoReconnectEnabled := False;
   FPingGraphHost := DefaultPingGraphHost;
   FPingGraphSeconds := DefaultPingGraphSeconds;
+  FKeepServersHours := DefaultKeepServersHours;
   try
     Ini := TIniFile.Create(ExtractFilePath(ParamStr(0)) + AutoUpdateSettingsFile);
     try
@@ -1981,6 +2059,7 @@ begin
       FAutoReconnectEnabled := Ini.ReadBool('Connection', 'AutoReconnect', False);
       FPingGraphHost := Trim(Ini.ReadString('PingGraph', 'Host', DefaultPingGraphHost));
       FPingGraphSeconds := Ini.ReadInteger('PingGraph', 'Seconds', DefaultPingGraphSeconds);
+      FKeepServersHours := Ini.ReadInteger('Servers', 'KeepHours', DefaultKeepServersHours);
     finally
       Ini.Free;
     end;
@@ -1993,6 +2072,8 @@ begin
   if FPingGraphHost = '' then FPingGraphHost := DefaultPingGraphHost;
   if FPingGraphSeconds < MinPingGraphSeconds then FPingGraphSeconds := MinPingGraphSeconds;
   if FPingGraphSeconds > MaxPingGraphSeconds then FPingGraphSeconds := MaxPingGraphSeconds;
+  if FKeepServersHours < 0 then FKeepServersHours := 0;
+  if FKeepServersHours > MaxKeepServersHours then FKeepServersHours := MaxKeepServersHours;
 end;
 
 procedure TForm1.SaveAutoUpdateSettings;
@@ -2007,6 +2088,7 @@ begin
       Ini.WriteBool('Connection', 'AutoReconnect', FAutoReconnectEnabled);
       Ini.WriteString('PingGraph', 'Host', FPingGraphHost);
       Ini.WriteInteger('PingGraph', 'Seconds', FPingGraphSeconds);
+      Ini.WriteInteger('Servers', 'KeepHours', FKeepServersHours);
     finally
       Ini.Free;
     end;
@@ -2028,10 +2110,10 @@ procedure TForm1.ShowAutoUpdateSettingsDialog;
 var
   Dlg: TForm;
   ChkEnabled, ChkAutoStart, ChkAutoReconnect: TCheckBox;
-  LblMinutes, LblPingHost, LblPingSeconds: TLabel;
-  EditMinutes, EditPingHost, EditPingSeconds: TEdit;
+  LblMinutes, LblPingHost, LblPingSeconds, LblKeepHours: TLabel;
+  EditMinutes, EditPingHost, EditPingSeconds, EditKeepHours: TEdit;
   BtnOK, BtnCancel: TButton;
-  Minutes, PingSeconds: Integer;
+  Minutes, PingSeconds, KeepHours: Integer;
 begin
   Dlg := TForm.Create(Self);
   try
@@ -2040,7 +2122,7 @@ begin
     Dlg.Position := poOwnerFormCenter;
     Dlg.Font := Self.Font;
     Dlg.ClientWidth := 360;
-    Dlg.ClientHeight := 300;
+    Dlg.ClientHeight := 356;
 
     ChkEnabled := TCheckBox.Create(Dlg);
     ChkEnabled.Parent := Dlg;
@@ -2097,6 +2179,20 @@ begin
     EditPingSeconds.MaxLength := 2;
     EditPingSeconds.Text := IntToStr(FPingGraphSeconds);
 
+    // Накопление серверов из разных обновлений
+    LblKeepHours := TLabel.Create(Dlg);
+    LblKeepHours.Parent := Dlg;
+    LblKeepHours.SetBounds(16, 236, 330, 16);
+    LblKeepHours.Caption := Format('Хранить серверы из прошлых обновлений, часов (0–%d, 0 — не хранить):',
+      [MaxKeepServersHours]);
+
+    EditKeepHours := TEdit.Create(Dlg);
+    EditKeepHours.Parent := Dlg;
+    EditKeepHours.SetBounds(16, 256, 60, 23);
+    EditKeepHours.NumbersOnly := True;
+    EditKeepHours.MaxLength := 3;
+    EditKeepHours.Text := IntToStr(FKeepServersHours);
+
     BtnOK := TButton.Create(Dlg);
     BtnOK.Parent := Dlg;
     BtnOK.Caption := 'ОК';
@@ -2131,6 +2227,11 @@ begin
       if (Trim(EditPingHost.Text) <> '') and (Pos(' ', Trim(EditPingHost.Text)) = 0) then
         FPingGraphHost := Trim(EditPingHost.Text);
 
+      KeepHours := StrToIntDef(Trim(EditKeepHours.Text), FKeepServersHours);
+      if KeepHours < 0 then KeepHours := 0;
+      if KeepHours > MaxKeepServersHours then KeepHours := MaxKeepServersHours;
+      FKeepServersHours := KeepHours;
+
       SaveAutoUpdateSettings;
       ApplyAutoUpdateTimer;
       ApplyPingGraphTimer;
@@ -2152,12 +2253,106 @@ end;
 // него не проходит никогда, и раньше такие серверы всегда получали
 // «Недоступен» и прятались фильтром «Оставить только рабочие». Их
 // проверяем UDP-пакетом OpenVPN (см. ProbeOpenVpnUdp).
+//
+// Проверки идут через очередь, не больше MaxParallelChecks одновременно:
+// при накопленном списке в 1000+ серверов «Проверить серверы» иначе разом
+// запустил бы 1000 потоков и столько же сетевых соединений.
 procedure TForm1.StartCheckForRow(ARow: Integer);
+var
+  Job: string;
 begin
   StringGrid1.Cells[7, ARow] := 'Проверка...';
-  TTCPCheckThread.Create(Self, ARow, StringGrid1.Cells[1, ARow],
-    StrToIntDef(StringGrid1.Cells[2, ARow], 443),
-    SameText(Trim(StringGrid1.Cells[6, ARow]), 'UDP'));
+  Job := Trim(StringGrid1.Cells[1, ARow]) + '|' + IntToStr(StrToIntDef(StringGrid1.Cells[2, ARow], 443));
+  if SameText(Trim(StringGrid1.Cells[6, ARow]), 'UDP') then
+    Job := Job + '|U';
+  FCheckQueue.Add(Job);
+  PumpCheckQueue;
+end;
+
+procedure TForm1.PumpCheckQueue;
+var
+  Parts: TArray<string>;
+begin
+  while (FRunningChecks < MaxParallelChecks) and (FCheckQueue.Count > 0) do
+  begin
+    Parts := FCheckQueue[0].Split(['|']);
+    FCheckQueue.Delete(0);
+    Inc(FRunningChecks);
+    TTCPCheckThread.Create(Self, -1, Parts[0], StrToIntDef(Parts[1], 443),
+      (Length(Parts) > 2) and (Parts[2] = 'U'));
+  end;
+end;
+
+procedure TForm1.CheckFinished;
+begin
+  if FRunningChecks > 0 then
+    Dec(FRunningChecks);
+  PumpCheckQueue;
+end;
+
+// Объединяет свежую выдачу VPN Gate с уже накопленным списком. Каждая строка
+// FMasterList — 7 полей + 8-е: время (Unix), когда сервер последний раз был в
+// выдаче. Свежие серверы получают текущее время; если сервер уже был в
+// списке, его статус проверки сохраняется. Серверы, которых в выдаче нет
+// дольше FKeepServersHours часов, удаляются (волонтёрские узлы часто меняют
+// IP и исчезают навсегда). FKeepServersHours = 0 — прежнее поведение: в
+// списке только свежая выдача.
+procedure TForm1.MergeFreshServers(Fresh: TStrings);
+var
+  NowUnix, SeenUnix: Int64;
+  OldByIP: TDictionary<string, string>;
+  FreshIPs: TDictionary<string, Boolean>;
+  Merged: TStringList;
+  Cols, OldCols: TArray<string>;
+  i: Integer;
+  OldLine: string;
+begin
+  NowUnix := DateTimeToUnix(Now);
+  OldByIP := TDictionary<string, string>.Create;
+  FreshIPs := TDictionary<string, Boolean>.Create;
+  Merged := TStringList.Create;
+  try
+    for i := 0 to FMasterList.Count - 1 do
+    begin
+      Cols := FMasterList[i].Split([',']);
+      if Length(Cols) >= 7 then
+        OldByIP.AddOrSetValue(Cols[0], FMasterList[i]);
+    end;
+
+    for i := 0 to Fresh.Count - 1 do
+    begin
+      Cols := Fresh[i].Split([',']);
+      if (Length(Cols) < 7) or FreshIPs.ContainsKey(Cols[0]) then Continue;
+      FreshIPs.Add(Cols[0], True);
+      // Статус проверки сохраняем от прежней записи — иначе после каждого
+      // обновления пришлось бы заново проверять весь накопленный список
+      if OldByIP.TryGetValue(Cols[0], OldLine) then
+      begin
+        OldCols := OldLine.Split([',']);
+        Cols[6] := OldCols[6];
+      end;
+      Merged.Add(string.Join(',', Copy(Cols, 0, 7)) + ',' + IntToStr(NowUnix));
+    end;
+
+    if FKeepServersHours > 0 then
+      for i := 0 to FMasterList.Count - 1 do
+      begin
+        Cols := FMasterList[i].Split([',']);
+        if (Length(Cols) < 7) or FreshIPs.ContainsKey(Cols[0]) then Continue;
+        if Length(Cols) >= 8 then
+          SeenUnix := StrToInt64Def(Cols[7], NowUnix)
+        else
+          SeenUnix := NowUnix; // запись из старой версии без отметки — считаем только что виденной
+        if NowUnix - SeenUnix <= Int64(FKeepServersHours) * 3600 then
+          Merged.Add(string.Join(',', Copy(Cols, 0, 7)) + ',' + IntToStr(SeenUnix));
+      end;
+
+    FMasterList.Assign(Merged);
+  finally
+    Merged.Free;
+    FreshIPs.Free;
+    OldByIP.Free;
+  end;
 end;
 
 procedure TForm1.Button2Click(Sender: TObject);
@@ -2257,6 +2452,9 @@ begin
     begin
       FMasterList[i] := Cols[0] + ',' + Cols[1] + ',' + Cols[2] + ',' +
         Cols[3] + ',' + Cols[4] + ',' + Cols[5] + ',' + NewStatus;
+      // 8-е поле — когда сервер последний раз был в выдаче VPN Gate (см. MergeFreshServers)
+      if Length(Cols) >= 8 then
+        FMasterList[i] := FMasterList[i] + ',' + Cols[7];
       Break;
     end;
   end;
@@ -3744,6 +3942,8 @@ begin
   FTempOvpn := TDictionary<string, string>.Create;
   FTempHostNames := TDictionary<string, string>.Create;
   FTempProtocols := TDictionary<string, Integer>.Create;
+  FPageServers := TStringList.Create;
+  FPageHostNames := TDictionary<string, string>.Create;
   FSuccess := False;
   inherited Create(False);
   FreeOnTerminate := True;
@@ -3755,6 +3955,8 @@ begin
   FTempOvpn.Free;
   FTempHostNames.Free;
   FTempProtocols.Free;
+  FPageServers.Free;
+  FPageHostNames.Free;
   inherited;
 end;
 
@@ -3768,6 +3970,8 @@ var
   i, j: Integer;
   SpeedBps, SpeedTenths: Int64;
   FoundRemote: Boolean;
+  ApiIPs: TDictionary<string, Boolean>;
+  PageIP, PageHost: string;
 begin
   Client := TNetHTTPClient.Create(nil);
   Lines := TStringList.Create;
@@ -3795,7 +3999,8 @@ begin
     begin
       try
         FProtocolsLoaded := ParseVpnGatePageProtocols(
-          Client.Get(VpnGatePageUrl).ContentAsString(TEncoding.UTF8), FTempProtocols) > 0;
+          Client.Get(VpnGatePageUrl).ContentAsString(TEncoding.UTF8), FTempProtocols,
+          FPageServers, FPageHostNames) > 0;
       except
         FProtocolsLoaded := False;
       end;
@@ -3903,6 +4108,28 @@ begin
         end;
       end;
     end;
+    // Серверы со страницы, которых нет в выдаче API (там только серверы с
+    // OpenVPN), — дописываем к списку: к ним можно подключиться через SoftEther
+    if FSuccess and FProtocolsLoaded then
+    begin
+      ApiIPs := TDictionary<string, Boolean>.Create;
+      try
+        for i := 0 to FTempServers.Count - 1 do
+          ApiIPs.AddOrSetValue(Copy(FTempServers[i], 1, Pos(',', FTempServers[i]) - 1), True);
+        for i := 0 to FPageServers.Count - 1 do
+        begin
+          PageIP := Copy(FPageServers[i], 1, Pos(',', FPageServers[i]) - 1);
+          if not ApiIPs.ContainsKey(PageIP) then
+          begin
+            FTempServers.Add(FPageServers[i]);
+            if FPageHostNames.TryGetValue(PageIP, PageHost) then
+              FTempHostNames.AddOrSetValue(PageIP, PageHost);
+          end;
+        end;
+      finally
+        ApiIPs.Free;
+      end;
+    end;
   finally
     Client.Free;
     Lines.Free;
@@ -3917,8 +4144,9 @@ end;
 
 procedure TUpdateThread.UpdateUI;
 var
-  i: Integer;
   UpdatedText: string;
+  Pair: TPair<string, string>;
+  ProtoPair: TPair<string, Integer>;
 begin
   // Возвращаем кнопку на место и скрываем прогресс-бар
   FForm.ProgressBar1.Visible := False;
@@ -3943,30 +4171,22 @@ begin
   FForm.FShowingWorkingOnly := False;
   FForm.Button3.Caption := 'Оставить только рабочие';
 
-  FForm.FMasterList.Clear;
-  for i := 0 to FTempServers.Count - 1 do
-    FForm.FMasterList.Add(FTempServers[i]);
-
-  // Передаем свежесобранный словарь .ovpn-конфигов форме (используется контекстным
-  // меню «Сохранить .ovpn файл») и освобождаем предыдущий
-  FreeAndNil(FForm.FOvpnConfigs);
-  FForm.FOvpnConfigs := FTempOvpn;
-  FTempOvpn := nil;
-
-  // Имена хостов (для SSTP) — так же, как .ovpn, но ещё и сохраняем на диск:
-  // иначе после перезапуска программы SSTP был бы недоступен до «Обновить»
-  FreeAndNil(FForm.FHostNames);
-  FForm.FHostNames := FTempHostNames;
-  FTempHostNames := nil;
-  FForm.SaveHostNames;
-
+  // Выдача VPN Gate каждый раз — лишь ~100 серверов из большого пула, и
+  // набор постоянно меняется. Поэтому свежий список не заменяет прежний, а
+  // объединяется с ним (см. MergeFreshServers): серверы из прошлых
+  // обновлений хранятся, пока не пропадут из выдачи дольше заданного срока.
+  // .ovpn-конфиги, имена хостов и протоколы тоже дополняются, а не заменяются.
+  for Pair in FTempOvpn do
+    FForm.FOvpnConfigs.AddOrSetValue(Pair.Key, Pair.Value);
+  for Pair in FTempHostNames do
+    FForm.FHostNames.AddOrSetValue(Pair.Key, Pair.Value);
   if FProtocolsLoaded then
-  begin
-    FreeAndNil(FForm.FServerProtocols);
-    FForm.FServerProtocols := FTempProtocols;
-    FTempProtocols := nil;
-    FForm.SaveServerProtocols;
-  end;
+    for ProtoPair in FTempProtocols do
+      FForm.FServerProtocols.AddOrSetValue(ProtoPair.Key, ProtoPair.Value);
+
+  FForm.MergeFreshServers(FTempServers);
+  FForm.SaveHostNames;
+  FForm.SaveServerProtocols;
 
   // Свежий список ещё не отсортирован — сбрасываем стрелку в шапке таблицы
   FForm.FSortColumn := -1;
