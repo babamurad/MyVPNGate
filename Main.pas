@@ -3154,7 +3154,6 @@ end;
 procedure TForm1.PingGraphPaint(Sender: TObject);
 const
   TitleHeight = 18;
-  SlotCount = 60; // столько же, сколько PingHistoryMax: график всегда одного масштаба по времени
 var
   C: TCanvas;
   R, Plot: TRect;
@@ -3240,13 +3239,17 @@ begin
   C.Font.Color := MixColors(BgColor, TextColor, 0.55);
   C.TextOut(Plot.Right - C.TextWidth(IntToStr(MaxV) + ' мс'), Plot.Top - 1, IntToStr(MaxV) + ' мс');
 
-  // Новые замеры — справа; потерянный ответ — красная черта во всю высоту и
-  // разрыв линии
-  Step := Plot.Width / (SlotCount - 1);
+  // Сколько бы замеров ни накопилось, они растягиваются на всю ширину:
+  // первый — у левого края, последний (новый) — у правого. Потерянный ответ —
+  // красная черта во всю высоту и разрыв линии.
+  if FPingHistory.Count > 1 then
+    Step := Plot.Width / (FPingHistory.Count - 1)
+  else
+    Step := 0;
   PenDown := False;
   for i := 0 to FPingHistory.Count - 1 do
   begin
-    X := Plot.Right - Round((FPingHistory.Count - 1 - i) * Step);
+    X := Plot.Left + Round(i * Step);
     V := FPingHistory[i];
     if V < 0 then
     begin
@@ -3262,7 +3265,13 @@ begin
     Y := Plot.Bottom - Round(V / MaxV * Plot.Height);
     C.Pen.Color := LineColor;
     C.Pen.Width := 2;
-    if PenDown then
+    if FPingHistory.Count = 1 then
+    begin
+      // Пока замер всего один — горизонтальная линия через весь график
+      C.MoveTo(Plot.Left, Y);
+      C.LineTo(Plot.Right, Y);
+    end
+    else if PenDown then
       C.LineTo(X, Y)
     else
     begin
