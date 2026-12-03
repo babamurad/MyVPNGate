@@ -262,6 +262,7 @@ type
     FPingGraphHost: string;                     // Что пинговать, пока VPN не подключён (настройка)
     FPingGraphSeconds: Integer;                 // Интервал замеров для графика, секунд (настройка)
     FKeepServersHours: Integer;                 // Сколько часов хранить серверы, пропавшие из выдачи VPN Gate (0 — не хранить; настройка)
+    FQuickButton: TButton;                      // «Быстрое подключение» / «Остановить перебор» / «Отключить VPN» в верхней панели
     FCheckQueue: TStringList;                   // Очередь проверок доступности: "IP|порт|U" (U — UDP); см. PumpCheckQueue
     FRunningChecks: Integer;                    // Сколько проверок идёт сейчас
     FContextRow: Integer;                      // Строка, по которой кликнули правой кнопкой (для контекстного меню)
@@ -296,6 +297,8 @@ type
     function LocateVpnCmd: string;
     procedure StartCheckForRow(ARow: Integer);
     procedure PumpCheckQueue;
+    procedure UpdateQuickButton;
+    procedure QuickButtonClick(Sender: TObject);
     procedure CheckFinished;
     procedure MergeFreshServers(Fresh: TStrings);
     procedure LoadHostNames;
@@ -1799,6 +1802,22 @@ begin
   FPingGraph.ShowHint := True; // текст подсказки — в ApplyPingGraphTimer
   Panel1.DoubleBuffered := True; // без этого график мерцает при каждой перерисовке
 
+  // Кнопка быстрого подключения — то же, что пункт «Быстрое подключение» в
+  // меню трея, но прямо в окне; её надпись меняется по состоянию (см.
+  // UpdateQuickButton). Свободное место — между «Оставить только рабочие» и
+  // кнопкой настроек.
+  FQuickButton := TButton.Create(Self);
+  FQuickButton.Parent := Panel1;
+  FQuickButton.SetBounds(Button3.Left + Button3.Width + 10, Button3.Top,
+    ButtonSettings.Left - (Button3.Left + Button3.Width) - 20, Button3.Height);
+  FQuickButton.Anchors := [akLeft, akTop, akRight]; // сжимается вместе с окном, не наезжая на кнопку настроек
+  FQuickButton.OnClick := QuickButtonClick;
+  FQuickButton.Hint := 'Перебирает проверенные рабочие серверы с поддержкой SoftEther ' +
+    '(с учётом фильтра по стране и «Только избранное»), от самого быстрого, ' +
+    'пока какой-нибудь не подключится — до 10 подряд';
+  FQuickButton.ShowHint := True;
+  UpdateQuickButton;
+
   // Таймер замеров для графика; интервал и адрес задаются в ApplyPingGraphTimer
   // после загрузки настроек
   FPingGraphTimer := TTimer.Create(Self);
@@ -3104,6 +3123,7 @@ begin
   else
     StatusBar1.Hint := S;
   StatusBar1.ShowHint := S <> '';
+  UpdateQuickButton; // статус меняется при каждом шаге подключения — кнопка следом
 
   // Дублируем в подсказку значка трея — это единственное, что видно, пока
   // окно свёрнуто
@@ -3121,6 +3141,7 @@ end;
 procedure TForm1.SetConnectedServerIP(const IP: string);
 begin
   FConnectedServerIP := IP;
+  UpdateQuickButton;
 
   // Цель графика пинга (сервер VPN или адрес из настроек) сменится со
   // следующего замера — делаем его сразу, чтобы график не ждал интервала
@@ -3468,8 +3489,15 @@ begin
     // Каскад подключается через SoftEther — серверы без SSL-VPN пропускаем,
     // иначе на них впустую уходят попытки перебора
     if ServerLacksProtocol(Cols[0], ProtoSoftEther) then Continue;
+    // Те же фильтры, что и у таблицы: «Быстрое подключение» выбирает среди
+    // того, что пользователь видит (например, только японские серверы)
+    if (FFilterCountry <> '') and (Cols[2] <> FFilterCountry) then Continue;
+    if FFavoritesOnly and (not IsFavorite(Cols[0])) then Continue;
 
-    Speed := StrToFloatDef(Cols[4], 0);
+    // Скорость хранится с точкой ("255.4"); без явного формата на русской
+    // Windows (разделитель — запятая) она читалась как 0 у всех серверов, и
+    // «лучший» сервер на деле выбирался только по пингу
+    Speed := StrToFloatDef(Cols[4], 0, TFormatSettings.Invariant);
     Ping := StrToIntDef(Cols[3], MaxInt);
 
     if (not Result) or (Speed > BestSpeed) or
@@ -3493,10 +3521,45 @@ var
 begin
   if not FindBestServerRow(IP, Port) then
   begin
-    ShowMessage('Нет ни одного проверенного рабочего сервера. Сначала нажмите «Проверить серверы».');
+    if (FFilterCountry <> '') or FFavoritesOnly then
+      ShowMessage('Среди серверов, подходящих под фильтр (страна / «Только избранное»), ' +
+        'нет ни одного проверенного рабочего с поддержкой SoftEther. Снимите фильтр ' +
+        'или нажмите «Проверить серверы».')
+    else
+      ShowMessage('Нет ни одного проверенного рабочего сервера с поддержкой SoftEther. ' +
+        'Сначала нажмите «Проверить серверы».');
     Exit;
   end;
   StartCascadeConnect('');
+  UpdateQuickButton;
+end;
+
+// Надпись кнопки быстрого подключения по текущему состоянию
+procedure TForm1.UpdateQuickButton;
+begin
+  if not Assigned(FQuickButton) then Exit;
+  if Assigned(FCascadeAttemptIPs) then
+    FQuickButton.Caption := Format('Остановить перебор (%d/%d)',
+      [FCascadeResults.Count + 1, FCascadeResults.Count + 1 + FCascadeRemaining])
+  else if FConnectedServerIP <> '' then
+    FQuickButton.Caption := 'Отключить VPN'
+  else
+    FQuickButton.Caption := 'Быстрое подключение';
+end;
+
+procedure TForm1.QuickButtonClick(Sender: TObject);
+begin
+  if Assigned(FCascadeAttemptIPs) then
+  begin
+    // Остановить перебор: текущую попытку тоже обрываем
+    FreeAndNil(FCascadeAttemptIPs);
+    MenuDisconnectSoftEtherClick(nil);
+  end
+  else if FConnectedServerIP <> '' then
+    MenuDisconnectSoftEtherClick(nil)
+  else
+    MenuTrayQuickConnectClick(nil);
+  UpdateQuickButton;
 end;
 
 procedure TForm1.MenuTrayCheckUpdateClick(Sender: TObject);
@@ -3596,6 +3659,7 @@ begin
   else
     SetVpnStatusText(Headline);
   FreeAndNil(FCascadeAttemptIPs);
+  UpdateQuickButton;
 end;
 
 // Результат фоновой проверки активного подключения (см.
