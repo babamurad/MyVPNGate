@@ -10,7 +10,7 @@ uses
   System.Net.URLClient, System.Net.HttpClient, System.Net.HttpClientComponent,
   Vcl.ComCtrls, System.ImageList, Vcl.ImgList, Vcl.Menus,
   System.Generics.Collections, System.IOUtils, Winapi.ShellAPI, System.IniFiles,
-  System.Win.Registry, System.JSON, Vcl.Imaging.pngimage;
+  System.Win.Registry, System.JSON, Vcl.Imaging.pngimage, Vcl.Themes;
 
 type
   TForm1 = class; // Предварительное объявление
@@ -234,6 +234,9 @@ type
     FHostNames: TDictionary<string, string>;   // IP -> имя хоста xxx.opengw.net (для SSTP; хранится в hostnames.txt)
     FSstpInUse: Boolean;                        // True — текущее (или устанавливаемое) подключение идёт через SSTP Windows, а не SoftEther
     FSstpAttemptId: Integer;                    // Номер последнего запущенного TSstpThread (как FSoftEtherAttemptId)
+    FPingGraph: TPaintBox;                      // График пинга в верхней панели (создаётся в FormCreate)
+    FPingHistory: TList<Integer>;               // Последние замеры пинга, мс (старые в начале; -1 — ответа не было)
+    FPingGraphIP: string;                       // К какому серверу относится FPingHistory
     FContextRow: Integer;                      // Строка, по которой кликнули правой кнопкой (для контекстного меню)
     FSortColumn: Integer;                      // Текущая колонка сортировки (-1 — нет)
     FSortAscending: Boolean;                   // Направление текущей сортировки
@@ -284,6 +287,8 @@ type
     procedure ConnectToServer(const IP: string; APort: Integer);
     procedure ReconnectToNextBestServer(const ExcludeIP: string);
     procedure HandleMonitorResult(SessionAlive: Boolean; const PingText: string);
+    procedure AddPingSample(const PingText: string);
+    procedure PingGraphPaint(Sender: TObject);
     procedure StartCascadeConnect(const InitialExcludeIP: string);
     procedure TryNextCascadeCandidate;
     procedure HandleConnectAttemptFailed(const FailedIP: string);
@@ -1568,6 +1573,19 @@ begin
   StringGrid1.FixedRows := 1;
   StringGrid1.RowCount := 2;
 
+  // График пинга — в свободном месте верхней панели, справа от фильтров и
+  // под кнопками; растягивается вместе с окном. Создаётся в коде, а не в
+  // .dfm: это просто поверхность для рисования без своих свойств.
+  FPingHistory := TList<Integer>.Create;
+  FPingGraph := TPaintBox.Create(Self);
+  FPingGraph.Parent := Panel1;
+  FPingGraph.SetBounds(480, 58, Panel1.ClientWidth - 480 - 16, Panel1.ClientHeight - 58 - 8);
+  FPingGraph.Anchors := [akLeft, akTop, akRight];
+  FPingGraph.OnPaint := PingGraphPaint;
+  FPingGraph.Hint := 'Пинг до сервера, к которому подключён VPN (замер раз в 10 секунд, последние 10 минут)';
+  FPingGraph.ShowHint := True;
+  Panel1.DoubleBuffered := True; // без этого график мерцает при каждой перерисовке
+
   // Сворачивание в трей: значок в трее появляется при сворачивании окна и
   // прячется обратно при восстановлении (см. ApplicationMinimize/RestoreFromTray)
   TrayIcon1.Icon := Application.Icon;
@@ -1686,6 +1704,7 @@ end;
 
 procedure TForm1.FormDestroy(Sender: TObject);
 begin
+  FPingHistory.Free;
   FOvpnConfigs.Free;
   FHostNames.Free;
   FMasterList.Free;
@@ -2679,6 +2698,16 @@ procedure TForm1.SetConnectedServerIP(const IP: string);
 begin
   FConnectedServerIP := IP;
 
+  // График пинга начинается заново для каждого нового сервера; после
+  // отключения прежний график остаётся на виде (с пометкой «отключено»)
+  if (IP <> '') and (IP <> FPingGraphIP) and Assigned(FPingHistory) then
+  begin
+    FPingHistory.Clear;
+    FPingGraphIP := IP;
+  end;
+  if Assigned(FPingGraph) then
+    FPingGraph.Invalidate;
+
   // Новое "поколение" отменяет результаты любых проверок связи, запущенных
   // для предыдущего состояния (см. TConnectionMonitorThread), и запускает
   // (или останавливает) сам мониторинг
@@ -3057,6 +3086,7 @@ const
 var
   FailedIP: string;
 begin
+  AddPingSample(PingText);
   if SessionAlive then
   begin
     FConsecutiveDrops := 0;
@@ -3090,6 +3120,158 @@ begin
     SetConnectedServerIP(''); // сама VPN-сессия может остаться висеть — это лишь снимает отметку в программе
     FSstpInUse := False;
   end;
+end;
+
+// Добавляет замер пинга (текст из ExtractPingMs: число, "<1" или "-") в
+// историю графика и перерисовывает его
+procedure TForm1.AddPingSample(const PingText: string);
+const
+  PingHistoryMax = 60; // 60 замеров по 10 секунд — последние 10 минут
+begin
+  if PingText = '<1' then
+    FPingHistory.Add(0)
+  else
+    FPingHistory.Add(StrToIntDef(PingText, -1));
+  while FPingHistory.Count > PingHistoryMax do
+    FPingHistory.Delete(0);
+  FPingGraph.Invalidate;
+end;
+
+// Смешивает два цвета: Ratio = 0 — чистый A, 1 — чистый B. Нужен, чтобы
+// сетка и рамка графика были «чуть светлее фона» в любой теме оформления.
+function MixColors(A, B: TColor; Ratio: Double): TColor;
+var
+  RA, RB: Cardinal;
+begin
+  RA := ColorToRGB(A);
+  RB := ColorToRGB(B);
+  Result := RGB(
+    Round(GetRValue(RA) + (GetRValue(RB) - GetRValue(RA)) * Ratio),
+    Round(GetGValue(RA) + (GetGValue(RB) - GetGValue(RA)) * Ratio),
+    Round(GetBValue(RA) + (GetBValue(RB) - GetBValue(RA)) * Ratio));
+end;
+
+procedure TForm1.PingGraphPaint(Sender: TObject);
+const
+  TitleHeight = 18;
+  SlotCount = 60; // столько же, сколько PingHistoryMax: график всегда одного масштаба по времени
+var
+  C: TCanvas;
+  R, Plot: TRect;
+  BgColor, TextColor, GridColor, LineColor, LossColor: TColor;
+  i, V, X, Y, MaxV, Sum, Count, Lost, Last: Integer;
+  Step: Double;
+  PenDown: Boolean;
+  Title, LastText: string;
+begin
+  C := FPingGraph.Canvas;
+  R := FPingGraph.ClientRect;
+
+  // Цвета — из текущего стиля VCL (Carbon или любого другого), чтобы график
+  // не выглядел чужеродным
+  BgColor := StyleServices.GetSystemColor(clWindow);
+  TextColor := StyleServices.GetSystemColor(clWindowText);
+  GridColor := MixColors(BgColor, TextColor, 0.18);
+  LineColor := RGB(60, 200, 120);
+  LossColor := RGB(230, 80, 70);
+
+  C.Brush.Style := bsSolid;
+  C.Brush.Color := BgColor;
+  C.Pen.Color := GridColor;
+  C.Pen.Width := 1;
+  C.Rectangle(R);
+
+  C.Font.Assign(Self.Font);
+  C.Font.Size := 8;
+  C.Font.Color := TextColor;
+  C.Brush.Style := bsClear;
+
+  if FPingHistory.Count = 0 then
+  begin
+    C.TextOut(R.Left + 6, R.Top + 4, 'График пинга появится после подключения к VPN');
+    Exit;
+  end;
+
+  // Сводка за видимый период
+  MaxV := 0;
+  Sum := 0;
+  Count := 0;
+  Lost := 0;
+  for i := 0 to FPingHistory.Count - 1 do
+  begin
+    V := FPingHistory[i];
+    if V < 0 then
+      Inc(Lost)
+    else
+    begin
+      Inc(Sum, V);
+      Inc(Count);
+      if V > MaxV then MaxV := V;
+    end;
+  end;
+  Last := FPingHistory[FPingHistory.Count - 1];
+  if Last < 0 then
+    LastText := 'нет ответа'
+  else
+    LastText := IntToStr(Last) + ' мс';
+
+  Title := 'Пинг ' + FPingGraphIP + ': ' + LastText;
+  if Count > 0 then
+    Title := Title + Format('   ср. %d   макс. %d', [Round(Sum / Count), MaxV]);
+  Title := Title + Format('   потери %d%%', [Round(Lost * 100 / FPingHistory.Count)]);
+  if FConnectedServerIP = '' then
+    Title := Title + '   (отключено)';
+  C.TextOut(R.Left + 6, R.Top + 3, Title);
+
+  Plot := Rect(R.Left + 6, R.Top + TitleHeight + 2, R.Right - 6, R.Bottom - 4);
+  if (Plot.Width < 10) or (Plot.Height < 10) then Exit;
+
+  // Масштаб по вертикали — до «круглого» значения с запасом сверху, но не
+  // меньше 50 мс, чтобы пинг в 5–10 мс не выглядел как скачки до потолка
+  MaxV := ((Round(MaxV * 1.15) div 50) + 1) * 50;
+  if MaxV < 50 then MaxV := 50;
+
+  // Сетка: середина и подпись верхней границы шкалы
+  C.Pen.Color := GridColor;
+  C.Pen.Style := psDot;
+  C.MoveTo(Plot.Left, Plot.Top + Plot.Height div 2);
+  C.LineTo(Plot.Right, Plot.Top + Plot.Height div 2);
+  C.Pen.Style := psSolid;
+  C.Font.Color := MixColors(BgColor, TextColor, 0.55);
+  C.TextOut(Plot.Right - C.TextWidth(IntToStr(MaxV) + ' мс'), Plot.Top - 1, IntToStr(MaxV) + ' мс');
+
+  // Новые замеры — справа; потерянный ответ — красная черта во всю высоту и
+  // разрыв линии
+  Step := Plot.Width / (SlotCount - 1);
+  PenDown := False;
+  for i := 0 to FPingHistory.Count - 1 do
+  begin
+    X := Plot.Right - Round((FPingHistory.Count - 1 - i) * Step);
+    V := FPingHistory[i];
+    if V < 0 then
+    begin
+      C.Pen.Color := LossColor;
+      C.Pen.Width := 1;
+      C.MoveTo(X, Plot.Top);
+      C.LineTo(X, Plot.Bottom);
+      PenDown := False;
+      Continue;
+    end;
+
+    if V > MaxV then V := MaxV;
+    Y := Plot.Bottom - Round(V / MaxV * Plot.Height);
+    C.Pen.Color := LineColor;
+    C.Pen.Width := 2;
+    if PenDown then
+      C.LineTo(X, Y)
+    else
+    begin
+      C.MoveTo(X, Y);
+      C.Pixels[X, Y] := LineColor; // одиночная точка, если соседей нет
+    end;
+    PenDown := True;
+  end;
+  C.Pen.Width := 1;
 end;
 
 procedure TForm1.PingTimerTimer(Sender: TObject);
