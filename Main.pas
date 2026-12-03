@@ -68,6 +68,8 @@ type
     FStatusText: string;
     FConnectedIP: string; // IP сервера, который нужно (пере)отметить подключённым в таблице ('' — снять отметку)
     FFailReason: string;  // коротко, почему попытка не удалась — для сводки каскада перебора
+    FFatal: Boolean;      // ошибка не из-за сервера (SoftEther не принял настройки и т.п.) — перебор продолжать бессмысленно
+    procedure DisconnectOtherAccounts;
     FAttemptId: Integer;  // номер этой попытки (см. TForm1.FSoftEtherAttemptId)
     function Superseded: Boolean;
     function RunCmd(const Args: string; out Output: string; LogOutput: Boolean = True): DWORD;
@@ -331,7 +333,9 @@ type
     procedure PingGraphPaint(Sender: TObject);
     procedure StartCascadeConnect(const InitialExcludeIP: string);
     procedure TryNextCascadeCandidate;
-    procedure HandleConnectAttemptFailed(const FailedIP, Reason: string);
+    procedure HandleConnectAttemptFailed(const FailedIP, Reason: string; Fatal: Boolean = False);
+    function IsCascadeCandidate(const Cols: TArray<string>; const ExcludeIP: string; ExcludeIPs: TStrings): Boolean;
+    function CountCascadeCandidates(ExcludeIPs: TStrings): Integer;
     procedure FinishCascadeWithFailure(const Headline: string);
     procedure ShowServerQRCode(const QRText: string; const ImageBytes: TBytes; Success: Boolean);
   public
@@ -1072,7 +1076,43 @@ procedure TSoftEtherThread.SyncConnectFailed;
 begin
   if Superseded then Exit;
   FForm.SetVpnStatusText(FStatusText);
-  FForm.HandleConnectAttemptFailed(FServerIP, FFailReason);
+  FForm.HandleConnectAttemptFailed(FServerIP, FFailReason, FFatal);
+end;
+
+// Ошибка 43 при AccountConnect: виртуальный адаптер занят другим
+// подключением SoftEther (например, созданным вручную в Client Manager или
+// встроенным плагином VPN Gate). Раз пользователь сам запустил подключение
+// из программы, отключаем все другие активные подключения SoftEther.
+procedure TSoftEtherThread.DisconnectOtherAccounts;
+var
+  Output, Line, Name: string;
+  Lines: TStringList;
+  i, Bar: Integer;
+begin
+  RunCmd('AccountList', Output);
+  Lines := TStringList.Create;
+  try
+    Lines.Text := Output;
+    Name := '';
+    for i := 0 to Lines.Count - 1 do
+    begin
+      Line := Lines[i];
+      Bar := Pos('|', Line);
+      if Bar = 0 then Continue;
+      // Пары строк "VPN Connection Setting Name |<имя>" и "Status |<состояние>"
+      if Pos('connection setting name', LowerCase(Copy(Line, 1, Bar))) > 0 then
+        Name := Trim(Copy(Line, Bar + 1, MaxInt))
+      else if (Name <> '') and (Pos('status', LowerCase(Copy(Line, 1, Bar))) > 0) then
+      begin
+        if (not SameText(Name, SoftEtherAccountName)) and
+           (not SameText(Trim(Copy(Line, Bar + 1, MaxInt)), 'Offline')) then
+          RunCmd('AccountDisconnect "' + Name + '"', Output);
+        Name := '';
+      end;
+    end;
+  finally
+    Lines.Free;
+  end;
 end;
 
 // Выполняет команду vpncmd и пишет её вместе с ответом и кодом завершения в
@@ -1164,7 +1204,11 @@ begin
   if ExitCode <> 0 then
   begin
     FStatusText := 'VPN: SoftEther не принял настройки подключения: ' + CompactVpnCmdOutput(Output);
-    Synchronize(SyncStatus);
+    FFailReason := CompactVpnCmdOutput(Output);
+    FFatal := True;
+    // Раньше тут был просто выход — «Быстрое подключение» так и висело на
+    // первом сервере, не узнав о неудаче
+    Synchronize(SyncConnectFailed);
     Exit;
   end;
 
@@ -1173,10 +1217,22 @@ begin
   ConnectStartedAt := Now - 1 / SecsPerDay;
   ExitCode := RunCmd('AccountConnect ' + SoftEtherAccountName, Output);
   if Superseded then Exit;
+  if ExitCode = 43 then
+  begin
+    // Адаптер занят другим подключением SoftEther — освобождаем и пробуем ещё раз
+    FStatusText := 'VPN: адаптер SoftEther занят другим подключением — отключаю его...';
+    Synchronize(SyncStatus);
+    DisconnectOtherAccounts;
+    if Superseded then Exit;
+    ExitCode := RunCmd('AccountConnect ' + SoftEtherAccountName, Output);
+    if Superseded then Exit;
+  end;
   if ExitCode <> 0 then
   begin
     FStatusText := 'VPN: SoftEther не запустил подключение: ' + CompactVpnCmdOutput(Output);
-    Synchronize(SyncStatus);
+    FFailReason := CompactVpnCmdOutput(Output);
+    FFatal := True;
+    Synchronize(SyncConnectFailed);
     Exit;
   end;
 
@@ -1814,7 +1870,7 @@ begin
   FQuickButton.OnClick := QuickButtonClick;
   FQuickButton.Hint := 'Перебирает проверенные рабочие серверы с поддержкой SoftEther ' +
     '(с учётом фильтра по стране и «Только избранное»), от самого быстрого, ' +
-    'пока какой-нибудь не подключится — до 10 подряд';
+    'пока какой-нибудь не подключится';
   FQuickButton.ShowHint := True;
   UpdateQuickButton;
 
@@ -2652,8 +2708,9 @@ begin
       'сервер с лучшей заявленной скоростью среди проверенных рабочих и ' +
       'подключается к нему — без захода в окно программы. Если этот сервер ' +
       'на деле не подключается (бывает — публичные узлы VPN Gate ' +
-      'непостоянны), программа сама пробует следующий по списку, и так до ' +
-      '10 серверов подряд, прежде чем сообщить о неудаче (список ошибок — в подсказке статус-бара).' + sLineBreak +
+      'непостоянны), программа сама пробует следующий по списку — и так по ' +
+      'всем проверенным рабочим серверам, пока какой-нибудь не подключится ' +
+      '(список ошибок — в подсказке статус-бара).' + sLineBreak +
     '  13. Пока подключение активно, статус-бар (и подсказка значка в трее) ' +
       'каждые 10 секунд показывает пинг до сервера и следит, жива ли сама ' +
       'VPN-сессия; в «Настройках» можно включить автоматическое ' +
@@ -3463,6 +3520,36 @@ end;
 // заявленной скоростью (пинг — как второй критерий при равной скорости).
 // ExcludeIP позволяет исключить конкретный сервер — например, тот, с
 // которым только что оборвалась связь, при автопереподключении.
+// Подходит ли сервер (строка FMasterList, разбитая на поля) для перебора
+// «Быстрого подключения» / автопереподключения
+function TForm1.IsCascadeCandidate(const Cols: TArray<string>; const ExcludeIP: string;
+  ExcludeIPs: TStrings): Boolean;
+begin
+  Result := False;
+  if Length(Cols) < 7 then Exit;
+  if Cols[6] <> 'Работает!' then Exit;
+  if (ExcludeIP <> '') and (Cols[0] = ExcludeIP) then Exit;
+  if Assigned(ExcludeIPs) and (ExcludeIPs.IndexOf(Cols[0]) >= 0) then Exit;
+  // Каскад подключается через SoftEther — серверы без SSL-VPN пропускаем,
+  // иначе на них впустую уходят попытки перебора
+  if ServerLacksProtocol(Cols[0], ProtoSoftEther) then Exit;
+  // Те же фильтры, что и у таблицы: «Быстрое подключение» выбирает среди
+  // того, что пользователь видит (например, только японские серверы)
+  if (FFilterCountry <> '') and (Cols[2] <> FFilterCountry) then Exit;
+  if FFavoritesOnly and (not IsFavorite(Cols[0])) then Exit;
+  Result := True;
+end;
+
+function TForm1.CountCascadeCandidates(ExcludeIPs: TStrings): Integer;
+var
+  i: Integer;
+begin
+  Result := 0;
+  for i := 0 to FMasterList.Count - 1 do
+    if IsCascadeCandidate(FMasterList[i].Split([',']), '', ExcludeIPs) then
+      Inc(Result);
+end;
+
 function TForm1.FindBestServerRow(out IP: string; out Port: Integer; const ExcludeIP: string;
   ExcludeIPs: TStrings): Boolean;
 var
@@ -3482,17 +3569,7 @@ begin
   for i := 0 to FMasterList.Count - 1 do
   begin
     Cols := FMasterList[i].Split([',']);
-    if Length(Cols) < 7 then Continue;
-    if Cols[6] <> 'Работает!' then Continue;
-    if (ExcludeIP <> '') and (Cols[0] = ExcludeIP) then Continue;
-    if Assigned(ExcludeIPs) and (ExcludeIPs.IndexOf(Cols[0]) >= 0) then Continue;
-    // Каскад подключается через SoftEther — серверы без SSL-VPN пропускаем,
-    // иначе на них впустую уходят попытки перебора
-    if ServerLacksProtocol(Cols[0], ProtoSoftEther) then Continue;
-    // Те же фильтры, что и у таблицы: «Быстрое подключение» выбирает среди
-    // того, что пользователь видит (например, только японские серверы)
-    if (FFilterCountry <> '') and (Cols[2] <> FFilterCountry) then Continue;
-    if FFavoritesOnly and (not IsFavorite(Cols[0])) then Continue;
+    if not IsCascadeCandidate(Cols, ExcludeIP, ExcludeIPs) then Continue;
 
     // Скорость хранится с точкой ("255.4"); без явного формата на русской
     // Windows (разделитель — запятая) она читалась как 0 у всех серверов, и
@@ -3576,20 +3653,21 @@ end;
 
 // Запускает перебор рабочих серверов: пробует лучший по заявленной скорости,
 // и если он не подключается (см. HandleConnectAttemptFailed) — следующий, и
-// так до MaxCascadeAttempts раз. Используется «Быстрым подключением» и
+// так по всем подходящим серверам. Используется «Быстрым подключением» и
 // автопереподключением при обрыве; обычное подключение к конкретному
 // серверу из контекстного меню каскад не запускает — там сервер выбирает
 // сам пользователь, и подменять его молча было бы неожиданно.
 procedure TForm1.StartCascadeConnect(const InitialExcludeIP: string);
-const
-  MaxCascadeAttempts = 10; // сколько разных серверов подряд пробуем, прежде чем сдаться
 begin
   FreeAndNil(FCascadeAttemptIPs);
   FCascadeAttemptIPs := TStringList.Create;
   FCascadeResults.Clear;
   if InitialExcludeIP <> '' then
     FCascadeAttemptIPs.Add(InitialExcludeIP);
-  FCascadeRemaining := MaxCascadeAttempts;
+  // Пробуем все подходящие проверенные серверы (от самых быстрых): «зелёный»
+  // статус — лишь открытый порт, и рабочим может оказаться любой из них.
+  // Остановить перебор можно кнопкой «Остановить перебор».
+  FCascadeRemaining := CountCascadeCandidates(FCascadeAttemptIPs);
   TryNextCascadeCandidate;
 end;
 
@@ -3626,13 +3704,20 @@ end;
 // TSoftEtherThread.SyncConnectFailed) — если она была частью каскада,
 // пробуем следующий сервер; если нет (ручной выбор из контекстного меню) —
 // ничего не делаем, пользователь уже увидел текст ошибки в статус-баре.
-procedure TForm1.HandleConnectAttemptFailed(const FailedIP, Reason: string);
+procedure TForm1.HandleConnectAttemptFailed(const FailedIP, Reason: string; Fatal: Boolean);
 begin
   if not Assigned(FCascadeAttemptIPs) then Exit;
   if Reason <> '' then
     FCascadeResults.Add(FailedIP + ' — ' + Reason)
   else
     FCascadeResults.Add(FailedIP + ' — ошибка подключения');
+  // Ошибка самого SoftEther (не сервера) повторится на любом сервере —
+  // перебор останавливаем сразу, с понятным итогом
+  if Fatal then
+  begin
+    FinishCascadeWithFailure('VPN: перебор остановлен — SoftEther не смог начать подключение');
+    Exit;
+  end;
   TryNextCascadeCandidate;
 end;
 
