@@ -41,6 +41,8 @@ type
     FTempServers: TStringList;
     FTempOvpn: TDictionary<string, string>;
     FTempHostNames: TDictionary<string, string>; // IP -> полное имя хоста (xxx.opengw.net), нужно для SSTP
+    FTempProtocols: TDictionary<string, Integer>; // IP -> флаги ProtoSoftEther/ProtoSstp со страницы vpngate.net
+    FProtocolsLoaded: Boolean; // страницу удалось загрузить и разобрать — иначе прежние данные не трогаем
     procedure UpdateUI;
   protected
     procedure Execute; override;
@@ -247,6 +249,7 @@ type
   private
     FOvpnConfigs: TDictionary<string, string>; // IP -> декодированный .ovpn (заполняется при обновлении списка)
     FHostNames: TDictionary<string, string>;   // IP -> имя хоста xxx.opengw.net (для SSTP; хранится в hostnames.txt)
+    FServerProtocols: TDictionary<string, Integer>; // IP -> какие протоколы поддерживает сервер (ProtoSoftEther/ProtoSstp; нет записи — неизвестно)
     FSstpInUse: Boolean;                        // True — текущее (или устанавливаемое) подключение идёт через SSTP Windows, а не SoftEther
     FSstpAttemptId: Integer;                    // Номер последнего запущенного TSstpThread (как FSoftEtherAttemptId)
     FPingGraph: TPaintBox;                      // График пинга в верхней панели (создаётся в FormCreate)
@@ -289,6 +292,9 @@ type
     procedure StartCheckForRow(ARow: Integer);
     procedure LoadHostNames;
     procedure SaveHostNames;
+    procedure LoadServerProtocols;
+    procedure SaveServerProtocols;
+    function ServerLacksProtocol(const IP: string; Proto: Integer): Boolean;
     procedure SetVpnStatusText(const S: string; const Details: string = '');
     procedure SetConnectedServerIP(const IP: string);
     function EnsureElevatedForSoftEther: Boolean;
@@ -470,6 +476,11 @@ const
   SstpConnectionName = 'MyVPNGate SSTP';  // имя VPN-подключения Windows, которое программа создаёт/переиспользует для SSTP
   VpnGateDomainSuffix = '.opengw.net';    // DNS-домен VPN Gate: короткое имя хоста из API + этот суффикс
   HostNamesFile = 'hostnames.txt';        // IP=имя хоста, сохраняется при обновлении списка (для SSTP)
+  ServerProtocolsFile = 'server_protocols.txt'; // IP=флаги поддерживаемых протоколов (см. ParseVpnGatePageProtocols)
+  VpnGatePageUrl = 'https://www.vpngate.net/en/';
+  // Флаги поддерживаемых сервером протоколов (кроме OpenVPN, который есть в API у всех)
+  ProtoSoftEther = 1; // SSL-VPN — собственный протокол SoftEther
+  ProtoSstp = 2;      // MS-SSTP
   // Если рядом с программой лежит файл с этим именем — считаем его
   // официальным установщиком SoftEther VPN Client и предлагаем запустить
   // его сам, вместо того чтобы отправлять пользователя искать его в сети
@@ -668,6 +679,64 @@ begin
     end;
   finally
     Lines.Free;
+  end;
+end;
+
+// API VPN Gate (CSV) не говорит, какие протоколы кроме OpenVPN есть у
+// сервера, а без SSL-VPN подключение через SoftEther невозможно в принципе
+// (на практике таких около 20 из 100). Это видно только в таблице на главной
+// странице vpngate.net: у каждого сервера в своей строке ссылка на
+// инструкцию howto_softether.aspx (SSL-VPN поддерживается) и/или
+// howto_sstp.aspx (MS-SSTP); у неподдерживаемого протокола ячейка пустая.
+// Под ссылкой SSL-VPN указаны порты: "TCP: 443" и/или "UDP: Supported" —
+// часть серверов принимает SoftEther только по UDP, а программа подключается
+// по TCP, поэтому ProtoSoftEther ставим только при наличии "TCP: ".
+// IP в строке — в <span style="font-size: 10pt;">. Возвращает число разобранных серверов.
+function ParseVpnGatePageProtocols(const Html: string; Dest: TDictionary<string, Integer>): Integer;
+const
+  RowStart = '<tr';
+  IpMarker = '<span style="font-size: 10pt;">';
+var
+  RowPos, NextPos, IpPos, IpEnd, Flags, CellPos, CellEnd: Integer;
+  Row, IP: string;
+begin
+  Result := 0;
+  RowPos := Pos(RowStart, Html);
+  while RowPos > 0 do
+  begin
+    NextPos := Pos(RowStart, Html, RowPos + Length(RowStart));
+    if NextPos > 0 then
+      Row := Copy(Html, RowPos, NextPos - RowPos)
+    else
+      Row := Copy(Html, RowPos, MaxInt);
+
+    IpPos := Pos(IpMarker, Row);
+    if IpPos > 0 then
+    begin
+      Inc(IpPos, Length(IpMarker));
+      IpEnd := Pos('<', Row, IpPos);
+      if IpEnd > IpPos then
+      begin
+        IP := Trim(Copy(Row, IpPos, IpEnd - IpPos));
+        // Только строки серверов: в остальных таблицах страницы такого IP нет
+        if (IP <> '') and (Pos('.', IP) > 0) and CharInSet(IP[1], ['0'..'9']) then
+        begin
+          Flags := 0;
+          CellPos := Pos('howto_softether.aspx', Row);
+          if CellPos > 0 then
+          begin
+            CellEnd := Pos('</td>', Row, CellPos);
+            if CellEnd = 0 then CellEnd := Length(Row) + 1;
+            if Pos('TCP: ', Copy(Row, CellPos, CellEnd - CellPos)) > 0 then
+              Flags := Flags or ProtoSoftEther;
+          end;
+          if Pos('howto_sstp.aspx', Row) > 0 then Flags := Flags or ProtoSstp;
+          Dest.AddOrSetValue(IP, Flags);
+          Inc(Result);
+        end;
+      end;
+    end;
+    RowPos := NextPos;
   end;
 end;
 
@@ -1677,6 +1746,8 @@ begin
   FOvpnConfigs := TDictionary<string, string>.Create;
   FHostNames := TDictionary<string, string>.Create;
   LoadHostNames;
+  FServerProtocols := TDictionary<string, Integer>.Create;
+  LoadServerProtocols;
   FContextRow := -1;
   FSortColumn := -1;
   FSortAscending := True;
@@ -1707,7 +1778,7 @@ begin
   StringGrid1.ColWidths[3] := 100;
   StringGrid1.ColWidths[4] := 85;
   StringGrid1.ColWidths[5] := 130;
-  StringGrid1.ColWidths[6] := 80;
+  StringGrid1.ColWidths[6] := 170; // транспорт OpenVPN + какие ещё протоколы есть у сервера
   StringGrid1.ColWidths[7] := 150;
 
   StringGrid1.DoubleBuffered := True;
@@ -1786,6 +1857,7 @@ begin
   FPingHistory.Free;
   FOvpnConfigs.Free;
   FHostNames.Free;
+  FServerProtocols.Free;
   FMasterList.Free;
   FFavorites.Free;
   FCascadeAttemptIPs.Free;
@@ -2415,6 +2487,7 @@ procedure TForm1.StringGrid1DrawCell(Sender: TObject; ACol, ARow: Integer;
 var
   IsConnectedRow: Boolean;
   CellText: string;
+  ProtoFlags: Integer;
 begin
   if ARow = 0 then Exit;
 
@@ -2462,6 +2535,30 @@ begin
   // На IP-ячейке добавляем маркеры избранного/подключения — саму ячейку
   // (Cells[]) не трогаем, чтобы не сломать сортировку/сохранение/экспорт
   CellText := StringGrid1.Cells[ACol, ARow];
+
+  // В колонке «Протокол» к транспорту OpenVPN (TCP/UDP) дописываем, какие
+  // ещё протоколы поддерживает сервер (по странице vpngate.net). Сама ячейка
+  // остаётся "TCP"/"UDP" — по ней работает остальная логика.
+  if (ACol = 6) and Assigned(FServerProtocols) and
+     FServerProtocols.TryGetValue(Trim(StringGrid1.Cells[1, ARow]), ProtoFlags) then
+  begin
+    if ProtoFlags = 0 then
+      CellText := CellText + ' · только OpenVPN'
+    else
+    begin
+      if (ProtoFlags and ProtoSoftEther) <> 0 then
+        CellText := CellText + ' · SoftEther';
+      if (ProtoFlags and ProtoSstp) <> 0 then
+      begin
+        if (ProtoFlags and ProtoSoftEther) <> 0 then
+          CellText := CellText + ', SSTP'
+        else
+          CellText := CellText + ' · SSTP';
+      end;
+    end;
+    if (ProtoFlags and ProtoSoftEther) = 0 then
+      StringGrid1.Canvas.Font.Color := clGray; // SoftEther не подключится — приглушаем
+  end;
   if ACol = 1 then
   begin
     if IsFavorite(Trim(StringGrid1.Cells[1, ARow])) then
@@ -2989,6 +3086,59 @@ begin
   end;
 end;
 
+procedure TForm1.LoadServerProtocols;
+var
+  SL: TStringList;
+  i: Integer;
+  FileName: string;
+begin
+  FileName := ExtractFilePath(ParamStr(0)) + ServerProtocolsFile;
+  if not FileExists(FileName) then Exit;
+  SL := TStringList.Create;
+  try
+    try
+      SL.LoadFromFile(FileName);
+      for i := 0 to SL.Count - 1 do
+        if SL.Names[i] <> '' then
+          FServerProtocols.AddOrSetValue(SL.Names[i], StrToIntDef(SL.ValueFromIndex[i], 0));
+    except
+      // повреждённый файл — просто работаем без пометок до следующего «Обновить»
+    end;
+  finally
+    SL.Free;
+  end;
+end;
+
+procedure TForm1.SaveServerProtocols;
+var
+  SL: TStringList;
+  Pair: TPair<string, Integer>;
+begin
+  if FServerProtocols = nil then Exit;
+  SL := TStringList.Create;
+  try
+    for Pair in FServerProtocols do
+      SL.Add(Pair.Key + '=' + IntToStr(Pair.Value));
+    try
+      SL.SaveToFile(ExtractFilePath(ParamStr(0)) + ServerProtocolsFile);
+    except
+    end;
+  finally
+    SL.Free;
+  end;
+end;
+
+// True — точно известно, что сервер НЕ поддерживает протокол Proto. Если
+// сведений о сервере нет (страница VPN Gate не загрузилась), считаем, что
+// поддерживает — лучше попробовать, чем молча пропустить рабочий сервер.
+function TForm1.ServerLacksProtocol(const IP: string; Proto: Integer): Boolean;
+var
+  Flags: Integer;
+begin
+  Result := Assigned(FServerProtocols) and FServerProtocols.TryGetValue(IP, Flags) and
+    ((Flags and Proto) = 0);
+end;
+
 procedure TForm1.MenuConnectSstpClick(Sender: TObject);
 var
   IP, HostName, Address: string;
@@ -2997,6 +3147,12 @@ begin
   if (FContextRow <= 0) or (FContextRow >= StringGrid1.RowCount) then Exit;
   IP := Trim(StringGrid1.Cells[1, FContextRow]);
   if IP = '' then Exit;
+
+  if ServerLacksProtocol(IP, ProtoSstp) and
+     (MessageDlg('По данным vpngate.net сервер ' + IP + ' не поддерживает SSTP — ' +
+       'подключиться к нему так, скорее всего, не получится. Всё равно попробовать?',
+       mtConfirmation, [mbYes, mbNo], 0) <> mrYes) then
+    Exit;
 
   // Сертификат сервера выписан на имя хоста, поэтому подключиться по IP
   // Windows не даст — без имени SSTP невозможен
@@ -3048,6 +3204,12 @@ begin
   // который публичные узлы VPN Gate слушают по умолчанию.
   if SameText(Trim(StringGrid1.Cells[6, FContextRow]), 'UDP') then
     Port := 443;
+
+  if ServerLacksProtocol(IP, ProtoSoftEther) and
+     (MessageDlg('По данным vpngate.net сервер ' + IP + ' не поддерживает протокол SoftEther ' +
+       '(SSL-VPN) — подключиться к нему так, скорее всего, не получится. Всё равно попробовать?',
+       mtConfirmation, [mbYes, mbNo], 0) <> mrYes) then
+    Exit;
 
   // Явный ручной выбор конкретного сервера — если вдруг ещё шёл каскад
   // перебора (например, от предыдущего «Быстрого подключения»), он тут
@@ -3105,6 +3267,9 @@ begin
     if Cols[6] <> 'Работает!' then Continue;
     if (ExcludeIP <> '') and (Cols[0] = ExcludeIP) then Continue;
     if Assigned(ExcludeIPs) and (ExcludeIPs.IndexOf(Cols[0]) >= 0) then Continue;
+    // Каскад подключается через SoftEther — серверы без SSL-VPN пропускаем,
+    // иначе на них впустую уходят попытки перебора
+    if ServerLacksProtocol(Cols[0], ProtoSoftEther) then Continue;
 
     Speed := StrToFloatDef(Cols[4], 0);
     Ping := StrToIntDef(Cols[3], MaxInt);
@@ -3578,6 +3743,7 @@ begin
   FTempServers := TStringList.Create;
   FTempOvpn := TDictionary<string, string>.Create;
   FTempHostNames := TDictionary<string, string>.Create;
+  FTempProtocols := TDictionary<string, Integer>.Create;
   FSuccess := False;
   inherited Create(False);
   FreeOnTerminate := True;
@@ -3588,6 +3754,7 @@ begin
   FTempServers.Free;
   FTempOvpn.Free;
   FTempHostNames.Free;
+  FTempProtocols.Free;
   inherited;
 end;
 
@@ -3618,6 +3785,19 @@ begin
       begin
         FErrorMessage := E.Message;
         FSuccess := False;
+      end;
+    end;
+
+    // Страница со сведениями о протоколах — необязательная: если не
+    // загрузилась или формат поменялся, список всё равно обновится, а
+    // пометки протоколов останутся от прошлого раза
+    if FSuccess then
+    begin
+      try
+        FProtocolsLoaded := ParseVpnGatePageProtocols(
+          Client.Get(VpnGatePageUrl).ContentAsString(TEncoding.UTF8), FTempProtocols) > 0;
+      except
+        FProtocolsLoaded := False;
       end;
     end;
 
@@ -3779,6 +3959,14 @@ begin
   FForm.FHostNames := FTempHostNames;
   FTempHostNames := nil;
   FForm.SaveHostNames;
+
+  if FProtocolsLoaded then
+  begin
+    FreeAndNil(FForm.FServerProtocols);
+    FForm.FServerProtocols := FTempProtocols;
+    FTempProtocols := nil;
+    FForm.SaveServerProtocols;
+  end;
 
   // Свежий список ещё не отсортирован — сбрасываем стрелку в шапке таблицы
   FForm.FSortColumn := -1;
