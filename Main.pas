@@ -459,10 +459,10 @@ end;
 
 const
   // Настройки автоматического подключения через SoftEther (публичные узлы
-  // VPN Gate работают через фиксированный хаб и служебную пару логин/пароль)
+  // VPN Gate работают через фиксированный хаб и служебную пару логин/пароль; SoftEther входит анонимно, пароль нужен для SSTP)
   SoftEtherHubName = 'VPNGATE';
   SoftEtherUser = 'vpn';
-  SoftEtherPassword = 'vpn';
+  SoftEtherPassword = 'vpn'; // SoftEther подключается анонимно (см. BuildSoftEtherAccountFile); пароль нужен для SSTP
   SoftEtherAccountName = 'MyVPNGateQuick'; // одно и то же имя переиспользуется под любой сервер
   SoftEtherNicName = 'VPN'; // имя виртуального адаптера по умолчанию у SoftEther VPN Client Manager
   VpnCmdPathCacheFile = 'vpncmd_path.txt';
@@ -766,8 +766,10 @@ begin
     sLineBreak +
     '        declare ClientAuth' + sLineBreak +
     '        {' + sLineBreak +
-    '                uint AuthType 1' + sLineBreak +
-    '                byte HashedPassword H8N7rT8BH44q0nFXC9NlFxetGzQ=' + sLineBreak +
+    // AuthType 0 — анонимная авторизация, как у встроенного в SoftEther
+    // плагина «VPN Gate Public VPN Relay Servers»: на практике с ней
+    // подключались серверы, которые с паролем vpn/vpn не подключались
+    '                uint AuthType 0' + sLineBreak +
     '                string Username ' + SoftEtherUser + sLineBreak +
     '        }' + sLineBreak +
     '        declare ClientOption' + sLineBreak +
@@ -1022,12 +1024,6 @@ begin
     Synchronize(SyncStatus);
     Exit;
   end;
-
-  // Пароль в файле — не настоящий (плейсхолдер-хэш из шаблона), выставляем
-  // реальный отдельной командой, как и раньше
-  RunCmd(Format('AccountPasswordSet %s /PASSWORD:%s /TYPE:standard',
-    [SoftEtherAccountName, SoftEtherPassword]), Output);
-  if Superseded then Exit;
 
   // Время начала — чтобы потом взять из журнала SoftEther только строки этой
   // попытки. С запасом в секунду: метки журнала и Now могут чуть разойтись.
