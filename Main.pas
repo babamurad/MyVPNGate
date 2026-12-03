@@ -10,7 +10,7 @@ uses
   System.Net.URLClient, System.Net.HttpClient, System.Net.HttpClientComponent,
   Vcl.ComCtrls, System.ImageList, Vcl.ImgList, Vcl.Menus,
   System.Generics.Collections, System.IOUtils, Winapi.ShellAPI, System.IniFiles,
-  System.Win.Registry, System.JSON, Vcl.Imaging.pngimage, Vcl.Themes, System.DateUtils, System.UITypes, System.Types;
+  System.Win.Registry, System.JSON, Vcl.Imaging.pngimage, Vcl.Themes, System.DateUtils, System.UITypes, System.Types, Vcl.CheckLst;
 
 type
   TForm1 = class; // Предварительное объявление
@@ -264,6 +264,7 @@ type
     FPingGraphHost: string;                     // Что пинговать, пока VPN не подключён (настройка)
     FPingGraphSeconds: Integer;                 // Интервал замеров для графика, секунд (настройка)
     FKeepServersHours: Integer;                 // Сколько часов хранить серверы, пропавшие из выдачи VPN Gate (0 — не хранить; настройка)
+    FSkipCountries: TStringList;                // Страны, которые «Быстрое подключение» и автопереподключение пропускают (настройка)
     FQuickButton: TButton;                      // «Быстрое подключение» / «Остановить перебор» / «Отключить VPN» в верхней панели
     FCheckQueue: TStringList;                   // Очередь проверок доступности: "IP|порт|U" (U — UDP); см. PumpCheckQueue
     FRunningChecks: Integer;                    // Сколько проверок идёт сейчас
@@ -2042,6 +2043,7 @@ begin
   FMasterList.Free;
   FFavorites.Free;
   FRemovedServers.Free;
+  FSkipCountries.Free;
   FCascadeAttemptIPs.Free;
   FCascadeResults.Free;
   FCheckQueue.Free;
@@ -2157,6 +2159,14 @@ begin
   FPingGraphHost := DefaultPingGraphHost;
   FPingGraphSeconds := DefaultPingGraphSeconds;
   FKeepServersHours := DefaultKeepServersHours;
+  if not Assigned(FSkipCountries) then
+  begin
+    FSkipCountries := TStringList.Create;
+    FSkipCountries.Sorted := True;
+    FSkipCountries.Duplicates := dupIgnore;
+    FSkipCountries.CaseSensitive := False;
+  end;
+  FSkipCountries.Clear;
   try
     Ini := TIniFile.Create(ExtractFilePath(ParamStr(0)) + AutoUpdateSettingsFile);
     try
@@ -2166,6 +2176,9 @@ begin
       FPingGraphHost := Trim(Ini.ReadString('PingGraph', 'Host', DefaultPingGraphHost));
       FPingGraphSeconds := Ini.ReadInteger('PingGraph', 'Seconds', DefaultPingGraphSeconds);
       FKeepServersHours := Ini.ReadInteger('Servers', 'KeepHours', DefaultKeepServersHours);
+      // Страны через '|' — в названиях встречаются пробелы и запятые нет
+      FSkipCountries.AddStrings(Ini.ReadString('QuickConnect', 'SkipCountries', '').Split(['|'],
+        TStringSplitOptions.ExcludeEmpty));
     finally
       Ini.Free;
     end;
@@ -2195,6 +2208,7 @@ begin
       Ini.WriteString('PingGraph', 'Host', FPingGraphHost);
       Ini.WriteInteger('PingGraph', 'Seconds', FPingGraphSeconds);
       Ini.WriteInteger('Servers', 'KeepHours', FKeepServersHours);
+      Ini.WriteString('QuickConnect', 'SkipCountries', string.Join('|', FSkipCountries.ToStringArray));
     finally
       Ini.Free;
     end;
@@ -2219,7 +2233,11 @@ var
   LblMinutes, LblPingHost, LblPingSeconds, LblKeepHours: TLabel;
   EditMinutes, EditPingHost, EditPingSeconds, EditKeepHours: TEdit;
   BtnOK, BtnCancel, BtnRestore: TButton;
-  Minutes, PingSeconds, KeepHours: Integer;
+  Minutes, PingSeconds, KeepHours, i: Integer;
+  LblSkip: TLabel;
+  ListSkip: TCheckListBox;
+  Countries: TStringList;
+  Cols: TArray<string>;
 begin
   Dlg := TForm.Create(Self);
   try
@@ -2227,7 +2245,7 @@ begin
     Dlg.BorderStyle := bsDialog;
     Dlg.Position := poOwnerFormCenter;
     Dlg.Font := Self.Font;
-    Dlg.ClientWidth := 360;
+    Dlg.ClientWidth := 600;
     Dlg.ClientHeight := 356;
 
     ChkEnabled := TCheckBox.Create(Dlg);
@@ -2299,6 +2317,36 @@ begin
     EditKeepHours.MaxLength := 3;
     EditKeepHours.Text := IntToStr(FKeepServersHours);
 
+    // Страны, которые «Быстрое подключение» пропускает: все страны из
+    // текущего списка плюс уже отмеченные (даже если их серверов сейчас нет)
+    LblSkip := TLabel.Create(Dlg);
+    LblSkip.Parent := Dlg;
+    LblSkip.SetBounds(376, 16, 210, 32);
+    LblSkip.WordWrap := True;
+    LblSkip.AutoSize := False;
+    LblSkip.Caption := 'Пропускать при быстром подключении и автопереподключении:';
+
+    ListSkip := TCheckListBox.Create(Dlg);
+    ListSkip.Parent := Dlg;
+    ListSkip.SetBounds(376, 52, 208, Dlg.ClientHeight - 52 - 56);
+    Countries := TStringList.Create;
+    try
+      Countries.Sorted := True;
+      Countries.Duplicates := dupIgnore;
+      for i := 0 to FMasterList.Count - 1 do
+      begin
+        Cols := FMasterList[i].Split([',']);
+        if (Length(Cols) >= 7) and (Trim(Cols[2]) <> '') then
+          Countries.Add(Cols[2]);
+      end;
+      Countries.AddStrings(FSkipCountries);
+      ListSkip.Items.Assign(Countries);
+    finally
+      Countries.Free;
+    end;
+    for i := 0 to ListSkip.Items.Count - 1 do
+      ListSkip.Checked[i] := FSkipCountries.IndexOf(ListSkip.Items[i]) >= 0;
+
     // Удалённые серверы (см. MenuRemoveServerClick) — вернуть их можно отсюда
     BtnRestore := TButton.Create(Dlg);
     BtnRestore.Parent := Dlg;
@@ -2350,6 +2398,11 @@ begin
       if KeepHours < 0 then KeepHours := 0;
       if KeepHours > MaxKeepServersHours then KeepHours := MaxKeepServersHours;
       FKeepServersHours := KeepHours;
+
+      FSkipCountries.Clear;
+      for i := 0 to ListSkip.Items.Count - 1 do
+        if ListSkip.Checked[i] then
+          FSkipCountries.Add(ListSkip.Items[i]);
 
       SaveAutoUpdateSettings;
       ApplyAutoUpdateTimer;
@@ -3644,6 +3697,10 @@ begin
   // того, что пользователь видит (например, только японские серверы)
   if (FFilterCountry <> '') and (Cols[2] <> FFilterCountry) then Exit;
   if FFavoritesOnly and (not IsFavorite(Cols[0])) then Exit;
+  // Страны, отмеченные в «Настройках» как пропускаемые — кроме случая, когда
+  // пользователь сам выбрал именно эту страну в фильтре таблицы
+  if Assigned(FSkipCountries) and (FSkipCountries.IndexOf(Cols[2]) >= 0) and
+     (Cols[2] <> FFilterCountry) then Exit;
   Result := True;
 end;
 
@@ -3709,6 +3766,10 @@ begin
       ShowMessage('Среди серверов, подходящих под фильтр (страна / «Только избранное»), ' +
         'нет ни одного проверенного рабочего с поддержкой SoftEther. Снимите фильтр ' +
         'или нажмите «Проверить серверы».')
+    else if Assigned(FSkipCountries) and (FSkipCountries.Count > 0) then
+      ShowMessage('Нет ни одного проверенного рабочего сервера с поддержкой SoftEther ' +
+        'среди стран, которые не пропускаются (см. «Настройки»). Нажмите «Проверить серверы» ' +
+        'или уберите часть стран из пропускаемых.')
     else
       ShowMessage('Нет ни одного проверенного рабочего сервера с поддержкой SoftEther. ' +
         'Сначала нажмите «Проверить серверы».');
