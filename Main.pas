@@ -69,8 +69,8 @@ type
     FConnectedIP: string; // IP сервера, который нужно (пере)отметить подключённым в таблице ('' — снять отметку)
     FFailReason: string;  // коротко, почему попытка не удалась — для сводки каскада перебора
     FFatal: Boolean;      // ошибка не из-за сервера (SoftEther не принял настройки и т.п.) — перебор продолжать бессмысленно
-    procedure DisconnectOtherAccounts;
     FAttemptId: Integer;  // номер этой попытки (см. TForm1.FSoftEtherAttemptId)
+    procedure DisconnectOtherAccounts;
     function Superseded: Boolean;
     function RunCmd(const Args: string; out Output: string; LogOutput: Boolean = True): DWORD;
     procedure SyncStatus;
