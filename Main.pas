@@ -63,6 +63,7 @@ type
     FServerPort: Integer;
     FStatusText: string;
     FConnectedIP: string; // IP сервера, который нужно (пере)отметить подключённым в таблице ('' — снять отметку)
+    FFailReason: string;  // коротко, почему попытка не удалась — для сводки каскада перебора
     FAttemptId: Integer;  // номер этой попытки (см. TForm1.FSoftEtherAttemptId)
     function Superseded: Boolean;
     function RunCmd(const Args: string; out Output: string; LogOutput: Boolean = True): DWORD;
@@ -274,6 +275,7 @@ type
     FReconnecting: Boolean;                     // True между обнаружением обрыва и стартом нового TSoftEtherThread — не даёт запустить переподключение дважды подряд
     FCascadeAttemptIPs: TStringList;            // IP серверов, уже испробованных в текущем каскаде подключения (nil — каскад не идёт)
     FCascadeRemaining: Integer;                 // Сколько ещё серверов можно попробовать в текущем каскаде
+    FCascadeResults: TStringList;               // «IP — причина» для каждого сервера, не подключившегося в текущем каскаде
     procedure StartServerListUpdate(AIsAuto: Boolean);
     procedure LoadAutoUpdateSettings;
     procedure SaveAutoUpdateSettings;
@@ -287,7 +289,7 @@ type
     procedure StartCheckForRow(ARow: Integer);
     procedure LoadHostNames;
     procedure SaveHostNames;
-    procedure SetVpnStatusText(const S: string);
+    procedure SetVpnStatusText(const S: string; const Details: string = '');
     procedure SetConnectedServerIP(const IP: string);
     function EnsureElevatedForSoftEther: Boolean;
     procedure ApplicationMinimize(Sender: TObject);
@@ -312,7 +314,8 @@ type
     procedure PingGraphPaint(Sender: TObject);
     procedure StartCascadeConnect(const InitialExcludeIP: string);
     procedure TryNextCascadeCandidate;
-    procedure HandleConnectAttemptFailed(const FailedIP: string);
+    procedure HandleConnectAttemptFailed(const FailedIP, Reason: string);
+    procedure FinishCascadeWithFailure(const Headline: string);
     procedure ShowServerQRCode(const QRText: string; const ImageBytes: TBytes; Success: Boolean);
   public
     { Public declarations }
@@ -924,7 +927,7 @@ procedure TSoftEtherThread.SyncConnectFailed;
 begin
   if Superseded then Exit;
   FForm.SetVpnStatusText(FStatusText);
-  FForm.HandleConnectAttemptFailed(FServerIP);
+  FForm.HandleConnectAttemptFailed(FServerIP, FFailReason);
 end;
 
 // Выполняет команду vpncmd и пишет её вместе с ответом и кодом завершения в
@@ -1145,6 +1148,15 @@ begin
       AppendSoftEtherLog('Журнал SoftEther Client за эту попытку:' + sLineBreak + ClientLog);
     if ClientLogError <> '' then
       FStatusText := 'VPN: ошибка подключения к ' + FServerIP + ' — SoftEther: ' + ClientLogError;
+
+    if ClientLogError <> '' then
+      FFailReason := ClientLogError
+    else if Failed then
+      FFailReason := ErrorText
+    else if SessionStatus <> '' then
+      FFailReason := 'не подключился за 60 с (статус SoftEther: ' + SessionStatus + ')'
+    else
+      FFailReason := 'не подключился за 60 с';
 
     AppendSoftEtherLog(FStatusText);
     // Сообщаем форме именно о НЕУДАЧЕ этой попытки (в отличие от текста
@@ -1682,6 +1694,7 @@ begin
   FConsecutiveDrops := 0;
   FCascadeAttemptIPs := nil;
   FCascadeRemaining := 0;
+  FCascadeResults := TStringList.Create;
 
   LoadFavorites;
 
@@ -1780,6 +1793,7 @@ begin
   FMasterList.Free;
   FFavorites.Free;
   FCascadeAttemptIPs.Free;
+  FCascadeResults.Free;
 end;
 
 // Application.OnMinimize срабатывает при сворачивании главного окна —
@@ -2354,7 +2368,7 @@ begin
       'подключается к нему — без захода в окно программы. Если этот сервер ' +
       'на деле не подключается (бывает — публичные узлы VPN Gate ' +
       'непостоянны), программа сама пробует следующий по списку, и так до ' +
-      '4 серверов подряд, прежде чем сообщить о неудаче.' + sLineBreak +
+      '10 серверов подряд, прежде чем сообщить о неудаче (список ошибок — в подсказке статус-бара).' + sLineBreak +
     '  13. Пока подключение активно, статус-бар (и подсказка значка в трее) ' +
       'каждые 10 секунд показывает пинг до сервера и следит, жива ли сама ' +
       'VPN-сессия; в «Настройках» можно включить автоматическое ' +
@@ -2786,12 +2800,18 @@ begin
 end;
 
 // Показывает текст в третьей панели статус-бара (статус SoftEther-подключения)
-procedure TForm1.SetVpnStatusText(const S: string);
+// Details — необязательные подробности (например, список серверов с
+// ошибками), которые не влезают в строку: они показываются во всплывающей
+// подсказке статус-бара вместе с самим текстом
+procedure TForm1.SetVpnStatusText(const S: string; const Details: string);
 begin
   if StatusBar1.Panels.Count > 2 then
     StatusBar1.Panels[2].Text := S;
   // Полный текст — во всплывающей подсказке, если он всё же не влез в панель
-  StatusBar1.Hint := S;
+  if Details <> '' then
+    StatusBar1.Hint := S + sLineBreak + sLineBreak + Details
+  else
+    StatusBar1.Hint := S;
   StatusBar1.ShowHint := S <> '';
 
   // Дублируем в подсказку значка трея — это единственное, что видно, пока
@@ -3140,10 +3160,11 @@ end;
 // сам пользователь, и подменять его молча было бы неожиданно.
 procedure TForm1.StartCascadeConnect(const InitialExcludeIP: string);
 const
-  MaxCascadeAttempts = 4; // сколько разных серверов подряд пробуем, прежде чем сдаться
+  MaxCascadeAttempts = 10; // сколько разных серверов подряд пробуем, прежде чем сдаться
 begin
   FreeAndNil(FCascadeAttemptIPs);
   FCascadeAttemptIPs := TStringList.Create;
+  FCascadeResults.Clear;
   if InitialExcludeIP <> '' then
     FCascadeAttemptIPs.Add(InitialExcludeIP);
   FCascadeRemaining := MaxCascadeAttempts;
@@ -3159,15 +3180,18 @@ begin
 
   if FCascadeRemaining <= 0 then
   begin
-    SetVpnStatusText('VPN: не удалось подключиться ни к одному из проверенных серверов');
-    FreeAndNil(FCascadeAttemptIPs);
+    FinishCascadeWithFailure(Format('VPN: не удалось подключиться ни к одному из %d серверов',
+      [FCascadeResults.Count]));
     Exit;
   end;
 
   if not FindBestServerRow(IP, Port, '', FCascadeAttemptIPs) then
   begin
-    SetVpnStatusText('VPN: больше нет проверенных рабочих серверов для подключения');
-    FreeAndNil(FCascadeAttemptIPs);
+    if FCascadeResults.Count > 0 then
+      FinishCascadeWithFailure(Format('VPN: больше нет проверенных рабочих серверов — ' +
+        'не подключился ни один из %d', [FCascadeResults.Count]))
+    else
+      FinishCascadeWithFailure('VPN: больше нет проверенных рабочих серверов для подключения');
     Exit;
   end;
 
@@ -3180,10 +3204,39 @@ end;
 // TSoftEtherThread.SyncConnectFailed) — если она была частью каскада,
 // пробуем следующий сервер; если нет (ручной выбор из контекстного меню) —
 // ничего не делаем, пользователь уже увидел текст ошибки в статус-баре.
-procedure TForm1.HandleConnectAttemptFailed(const FailedIP: string);
+procedure TForm1.HandleConnectAttemptFailed(const FailedIP, Reason: string);
 begin
   if not Assigned(FCascadeAttemptIPs) then Exit;
+  if Reason <> '' then
+    FCascadeResults.Add(FailedIP + ' — ' + Reason)
+  else
+    FCascadeResults.Add(FailedIP + ' — ошибка подключения');
   TryNextCascadeCandidate;
+end;
+
+// Каскад перебора закончился ничем: в строке статуса — итог, а какие
+// серверы пробовались и почему каждый не подключился — во всплывающей
+// подсказке статус-бара (наведите мышь) и в softether_log.txt
+procedure TForm1.FinishCascadeWithFailure(const Headline: string);
+var
+  Details: string;
+  i: Integer;
+begin
+  Details := '';
+  for i := 0 to FCascadeResults.Count - 1 do
+  begin
+    if Details <> '' then Details := Details + sLineBreak;
+    Details := Details + IntToStr(i + 1) + '. ' + FCascadeResults[i];
+  end;
+
+  if Details <> '' then
+  begin
+    SetVpnStatusText(Headline + ' (наведите мышь — список ошибок)', Details);
+    AppendSoftEtherLog(Headline + ':' + sLineBreak + Details);
+  end
+  else
+    SetVpnStatusText(Headline);
+  FreeAndNil(FCascadeAttemptIPs);
 end;
 
 // Результат фоновой проверки активного подключения (см.
