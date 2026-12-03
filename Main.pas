@@ -75,6 +75,20 @@ type
     constructor Create(AForm: TForm1; AAction: TSoftEtherAction; const AServerIP: string; AServerPort: Integer);
   end;
 
+  // Один замер пинга для графика в верхней панели (см. TForm1.PingGraphTimerTick):
+  // обычный ping.exe в фоне, чтобы интерфейс не подвисал на таймауте
+  TGraphPingThread = class(TThread)
+  private
+    FForm: TForm1;
+    FTarget: string;
+    FPingText: string;
+    procedure SyncResult;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(AForm: TForm1; const ATarget: string);
+  end;
+
   TSstpAction = (ssaConnect, ssaDisconnect);
 
   // Подключение через встроенный VPN-клиент Windows по протоколу MS-SSTP
@@ -236,7 +250,11 @@ type
     FSstpAttemptId: Integer;                    // Номер последнего запущенного TSstpThread (как FSoftEtherAttemptId)
     FPingGraph: TPaintBox;                      // График пинга в верхней панели (создаётся в FormCreate)
     FPingHistory: TList<Integer>;               // Последние замеры пинга, мс (старые в начале; -1 — ответа не было)
-    FPingGraphIP: string;                       // К какому серверу относится FPingHistory
+    FPingGraphIP: string;                       // К какому адресу относится FPingHistory
+    FPingGraphTimer: TTimer;                    // Замеры для графика — постоянно, с VPN и без
+    FPingGraphBusy: Boolean;                    // Предыдущий замер ещё идёт — следующий тик пропускаем
+    FPingGraphHost: string;                     // Что пинговать, пока VPN не подключён (настройка)
+    FPingGraphSeconds: Integer;                 // Интервал замеров для графика, секунд (настройка)
     FContextRow: Integer;                      // Строка, по которой кликнули правой кнопкой (для контекстного меню)
     FSortColumn: Integer;                      // Текущая колонка сортировки (-1 — нет)
     FSortAscending: Boolean;                   // Направление текущей сортировки
@@ -288,6 +306,9 @@ type
     procedure ReconnectToNextBestServer(const ExcludeIP: string);
     procedure HandleMonitorResult(SessionAlive: Boolean; const PingText: string);
     procedure AddPingSample(const PingText: string);
+    procedure PingGraphTimerTick(Sender: TObject);
+    procedure HandleGraphPing(const Target, PingText: string);
+    procedure ApplyPingGraphTimer;
     procedure PingGraphPaint(Sender: TObject);
     procedure StartCascadeConnect(const InitialExcludeIP: string);
     procedure TryNextCascadeCandidate;
@@ -429,6 +450,10 @@ const
   ServersUpdatedFile = 'servers_updated.txt'; // хранит дату/время последнего успешного обновления списка серверов
   AutoUpdateSettingsFile = 'autoupdate.ini';  // хранит настройки автообновления (включено/выключено, интервал)
   DefaultAutoUpdateMinutes = 30;
+  DefaultPingGraphHost = '108.177.14.100'; // адрес Google, отвечающий на ping (8.8.8.8 в некоторых сетях молчит)
+  DefaultPingGraphSeconds = 3;
+  MinPingGraphSeconds = 1;
+  MaxPingGraphSeconds = 60;
   MinAutoUpdateMinutes = 5;
   MaxAutoUpdateMinutes = 1440; // сутки
   FavoritesFile = 'favorites.txt';  // список избранных IP, по одному в строке
@@ -1100,6 +1125,33 @@ begin
   end;
 end;
 
+{ TGraphPingThread }
+
+constructor TGraphPingThread.Create(AForm: TForm1; const ATarget: string);
+begin
+  inherited Create(False);
+  FreeOnTerminate := True;
+  FForm := AForm;
+  FTarget := ATarget;
+end;
+
+procedure TGraphPingThread.SyncResult;
+begin
+  FForm.HandleGraphPing(FTarget, FPingText);
+end;
+
+procedure TGraphPingThread.Execute;
+var
+  Output: string;
+  ExitCode: DWORD;
+begin
+  // Время ответа берём из текста, а не из кода завершения: ping.exe отдаёт 0
+  // и на «Заданный узел недоступен», где времени ответа нет
+  RunProcessCapture('ping -n 1 -w 2000 ' + FTarget, 5000, Output, ExitCode);
+  FPingText := ExtractPingMs(Output);
+  Synchronize(SyncResult);
+end;
+
 { TSstpThread }
 
 constructor TSstpThread.Create(AForm: TForm1; AAction: TSstpAction; const AServerIP, AServerAddress: string);
@@ -1582,9 +1634,14 @@ begin
   FPingGraph.SetBounds(480, 58, Panel1.ClientWidth - 480 - 16, Panel1.ClientHeight - 58 - 8);
   FPingGraph.Anchors := [akLeft, akTop, akRight];
   FPingGraph.OnPaint := PingGraphPaint;
-  FPingGraph.Hint := 'Пинг до сервера, к которому подключён VPN (замер раз в 10 секунд, последние 10 минут)';
-  FPingGraph.ShowHint := True;
+  FPingGraph.ShowHint := True; // текст подсказки — в ApplyPingGraphTimer
   Panel1.DoubleBuffered := True; // без этого график мерцает при каждой перерисовке
+
+  // Таймер замеров для графика; интервал и адрес задаются в ApplyPingGraphTimer
+  // после загрузки настроек
+  FPingGraphTimer := TTimer.Create(Self);
+  FPingGraphTimer.Enabled := False;
+  FPingGraphTimer.OnTimer := PingGraphTimerTick;
 
   // Сворачивание в трей: значок в трее появляется при сворачивании окна и
   // прячется обратно при восстановлении (см. ApplicationMinimize/RestoreFromTray)
@@ -1596,6 +1653,7 @@ begin
   // и сразу применяются к таймеру (кнопка «Настройки» меняет их на лету)
   LoadAutoUpdateSettings;
   ApplyAutoUpdateTimer;
+  ApplyPingGraphTimer;
 
   FOvpnConfigs := TDictionary<string, string>.Create;
   FHostNames := TDictionary<string, string>.Create;
@@ -1704,6 +1762,7 @@ end;
 
 procedure TForm1.FormDestroy(Sender: TObject);
 begin
+  FPingGraphTimer.Enabled := False;
   FPingHistory.Free;
   FOvpnConfigs.Free;
   FHostNames.Free;
@@ -1819,12 +1878,16 @@ begin
   FAutoUpdateEnabled := False;
   FAutoUpdateMinutes := DefaultAutoUpdateMinutes;
   FAutoReconnectEnabled := False;
+  FPingGraphHost := DefaultPingGraphHost;
+  FPingGraphSeconds := DefaultPingGraphSeconds;
   try
     Ini := TIniFile.Create(ExtractFilePath(ParamStr(0)) + AutoUpdateSettingsFile);
     try
       FAutoUpdateEnabled := Ini.ReadBool('AutoUpdate', 'Enabled', False);
       FAutoUpdateMinutes := Ini.ReadInteger('AutoUpdate', 'Minutes', DefaultAutoUpdateMinutes);
       FAutoReconnectEnabled := Ini.ReadBool('Connection', 'AutoReconnect', False);
+      FPingGraphHost := Trim(Ini.ReadString('PingGraph', 'Host', DefaultPingGraphHost));
+      FPingGraphSeconds := Ini.ReadInteger('PingGraph', 'Seconds', DefaultPingGraphSeconds);
     finally
       Ini.Free;
     end;
@@ -1834,6 +1897,9 @@ begin
 
   if FAutoUpdateMinutes < MinAutoUpdateMinutes then FAutoUpdateMinutes := MinAutoUpdateMinutes;
   if FAutoUpdateMinutes > MaxAutoUpdateMinutes then FAutoUpdateMinutes := MaxAutoUpdateMinutes;
+  if FPingGraphHost = '' then FPingGraphHost := DefaultPingGraphHost;
+  if FPingGraphSeconds < MinPingGraphSeconds then FPingGraphSeconds := MinPingGraphSeconds;
+  if FPingGraphSeconds > MaxPingGraphSeconds then FPingGraphSeconds := MaxPingGraphSeconds;
 end;
 
 procedure TForm1.SaveAutoUpdateSettings;
@@ -1846,6 +1912,8 @@ begin
       Ini.WriteBool('AutoUpdate', 'Enabled', FAutoUpdateEnabled);
       Ini.WriteInteger('AutoUpdate', 'Minutes', FAutoUpdateMinutes);
       Ini.WriteBool('Connection', 'AutoReconnect', FAutoReconnectEnabled);
+      Ini.WriteString('PingGraph', 'Host', FPingGraphHost);
+      Ini.WriteInteger('PingGraph', 'Seconds', FPingGraphSeconds);
     finally
       Ini.Free;
     end;
@@ -1867,10 +1935,10 @@ procedure TForm1.ShowAutoUpdateSettingsDialog;
 var
   Dlg: TForm;
   ChkEnabled, ChkAutoStart, ChkAutoReconnect: TCheckBox;
-  LblMinutes: TLabel;
-  EditMinutes: TEdit;
+  LblMinutes, LblPingHost, LblPingSeconds: TLabel;
+  EditMinutes, EditPingHost, EditPingSeconds: TEdit;
   BtnOK, BtnCancel: TButton;
-  Minutes: Integer;
+  Minutes, PingSeconds: Integer;
 begin
   Dlg := TForm.Create(Self);
   try
@@ -1879,7 +1947,7 @@ begin
     Dlg.Position := poOwnerFormCenter;
     Dlg.Font := Self.Font;
     Dlg.ClientWidth := 360;
-    Dlg.ClientHeight := 222;
+    Dlg.ClientHeight := 300;
 
     ChkEnabled := TCheckBox.Create(Dlg);
     ChkEnabled.Parent := Dlg;
@@ -1912,6 +1980,30 @@ begin
     ChkAutoReconnect.Caption := 'Переподключаться к другому серверу при обрыве связи';
     ChkAutoReconnect.Checked := FAutoReconnectEnabled;
 
+    // График пинга: что пинговать без VPN и как часто
+    LblPingHost := TLabel.Create(Dlg);
+    LblPingHost.Parent := Dlg;
+    LblPingHost.SetBounds(16, 180, 200, 16);
+    LblPingHost.Caption := 'График пинга без VPN — адрес:';
+
+    EditPingHost := TEdit.Create(Dlg);
+    EditPingHost.Parent := Dlg;
+    EditPingHost.SetBounds(16, 200, 200, 23);
+    EditPingHost.MaxLength := 253;
+    EditPingHost.Text := FPingGraphHost;
+
+    LblPingSeconds := TLabel.Create(Dlg);
+    LblPingSeconds.Parent := Dlg;
+    LblPingSeconds.SetBounds(232, 180, 120, 16);
+    LblPingSeconds.Caption := Format('Раз в, сек (%d–%d):', [MinPingGraphSeconds, MaxPingGraphSeconds]);
+
+    EditPingSeconds := TEdit.Create(Dlg);
+    EditPingSeconds.Parent := Dlg;
+    EditPingSeconds.SetBounds(232, 200, 60, 23);
+    EditPingSeconds.NumbersOnly := True;
+    EditPingSeconds.MaxLength := 2;
+    EditPingSeconds.Text := IntToStr(FPingGraphSeconds);
+
     BtnOK := TButton.Create(Dlg);
     BtnOK.Parent := Dlg;
     BtnOK.Caption := 'ОК';
@@ -1937,8 +2029,18 @@ begin
       FAutoUpdateEnabled := ChkEnabled.Checked;
       FAutoUpdateMinutes := Minutes;
       FAutoReconnectEnabled := ChkAutoReconnect.Checked;
+
+      PingSeconds := StrToIntDef(Trim(EditPingSeconds.Text), FPingGraphSeconds);
+      if PingSeconds < MinPingGraphSeconds then PingSeconds := MinPingGraphSeconds;
+      if PingSeconds > MaxPingGraphSeconds then PingSeconds := MaxPingGraphSeconds;
+      FPingGraphSeconds := PingSeconds;
+      // Пробелы и прочее, что ping.exe воспринял бы как лишние параметры, не пускаем
+      if (Trim(EditPingHost.Text) <> '') and (Pos(' ', Trim(EditPingHost.Text)) = 0) then
+        FPingGraphHost := Trim(EditPingHost.Text);
+
       SaveAutoUpdateSettings;
       ApplyAutoUpdateTimer;
+      ApplyPingGraphTimer;
 
       SetAutoStartEnabled(ChkAutoStart.Checked);
     end;
@@ -2698,15 +2800,10 @@ procedure TForm1.SetConnectedServerIP(const IP: string);
 begin
   FConnectedServerIP := IP;
 
-  // График пинга начинается заново для каждого нового сервера; после
-  // отключения прежний график остаётся на виде (с пометкой «отключено»)
-  if (IP <> '') and (IP <> FPingGraphIP) and Assigned(FPingHistory) then
-  begin
-    FPingHistory.Clear;
-    FPingGraphIP := IP;
-  end;
-  if Assigned(FPingGraph) then
-    FPingGraph.Invalidate;
+  // Цель графика пинга (сервер VPN или адрес из настроек) сменится со
+  // следующего замера — делаем его сразу, чтобы график не ждал интервала
+  if Assigned(FPingGraphTimer) and FPingGraphTimer.Enabled then
+    PingGraphTimerTick(nil);
 
   // Новое "поколение" отменяет результаты любых проверок связи, запущенных
   // для предыдущего состояния (см. TConnectionMonitorThread), и запускает
@@ -3086,7 +3183,6 @@ const
 var
   FailedIP: string;
 begin
-  AddPingSample(PingText);
   if SessionAlive then
   begin
     FConsecutiveDrops := 0;
@@ -3126,7 +3222,7 @@ end;
 // историю графика и перерисовывает его
 procedure TForm1.AddPingSample(const PingText: string);
 const
-  PingHistoryMax = 60; // 60 замеров по 10 секунд — последние 10 минут
+  PingHistoryMax = 100; // при замере раз в 3 секунды — последние 5 минут
 begin
   if PingText = '<1' then
     FPingHistory.Add(0)
@@ -3187,7 +3283,7 @@ begin
 
   if FPingHistory.Count = 0 then
   begin
-    C.TextOut(R.Left + 6, R.Top + 4, 'График пинга появится после подключения к VPN');
+    C.TextOut(R.Left + 6, R.Top + 4, 'Пинг: ждём первый замер...');
     Exit;
   end;
 
@@ -3214,12 +3310,13 @@ begin
   else
     LastText := IntToStr(Last) + ' мс';
 
-  Title := 'Пинг ' + FPingGraphIP + ': ' + LastText;
+  if FPingGraphIP = FConnectedServerIP then
+    Title := 'Пинг VPN ' + FPingGraphIP + ': ' + LastText
+  else
+    Title := 'Пинг ' + FPingGraphIP + ' (без VPN): ' + LastText;
   if Count > 0 then
     Title := Title + Format('   ср. %d   макс. %d', [Round(Sum / Count), MaxV]);
   Title := Title + Format('   потери %d%%', [Round(Lost * 100 / FPingHistory.Count)]);
-  if FConnectedServerIP = '' then
-    Title := Title + '   (отключено)';
   C.TextOut(R.Left + 6, R.Top + 3, Title);
 
   Plot := Rect(R.Left + 6, R.Top + TitleHeight + 2, R.Right - 6, R.Bottom - 4);
@@ -3281,6 +3378,48 @@ begin
     PenDown := True;
   end;
   C.Pen.Width := 1;
+end;
+
+// Настраивает таймер замеров для графика по текущим настройкам. График
+// работает всегда: пока VPN подключён — пинг до его сервера, иначе — до
+// адреса из настроек (по нему видно качество самого интернета).
+procedure TForm1.ApplyPingGraphTimer;
+begin
+  FPingGraphTimer.Interval := FPingGraphSeconds * 1000;
+  FPingGraphTimer.Enabled := True;
+  FPingGraph.Hint := Format('Пинг раз в %d с: до сервера VPN, пока он подключён, иначе до %s ' +
+    '(адрес и интервал — в «Настройках»)', [FPingGraphSeconds, FPingGraphHost]);
+  PingGraphTimerTick(nil); // первый замер — сразу, не дожидаясь интервала
+end;
+
+procedure TForm1.PingGraphTimerTick(Sender: TObject);
+var
+  Target: string;
+begin
+  // Медленный ответ (таймаут до 2 с) не должен копить параллельные ping.exe
+  if FPingGraphBusy then Exit;
+
+  if FConnectedServerIP <> '' then
+    Target := FConnectedServerIP
+  else
+    Target := FPingGraphHost;
+  if Target = '' then Exit;
+
+  FPingGraphBusy := True;
+  TGraphPingThread.Create(Self, Target);
+end;
+
+procedure TForm1.HandleGraphPing(const Target, PingText: string);
+begin
+  FPingGraphBusy := False;
+
+  // Цель сменилась (подключились к VPN или отключились) — начинаем график заново
+  if Target <> FPingGraphIP then
+  begin
+    FPingHistory.Clear;
+    FPingGraphIP := Target;
+  end;
+  AddPingSample(PingText);
 end;
 
 procedure TForm1.PingTimerTimer(Sender: TObject);
