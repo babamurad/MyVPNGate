@@ -720,7 +720,14 @@ begin
       begin
         Picked.Add(Line);
         if Pos('rror', Line) > 0 then
+        begin
           LastError := Trim(Copy(Line, 24, MaxInt)); // без "ГГГГ-ММ-ДД чч:мм:сс.ммм "
+          // Строка вида 'VPN Connection Setting "...": The connection has been
+          // either disconnected or it failed. Cause: <причина>' — в статус-бар
+          // влезает только начало, а важна именно причина
+          if Pos('Cause:', LastError) > 0 then
+            LastError := Trim(Copy(LastError, Pos('Cause:', LastError) + Length('Cause:'), MaxInt));
+        end;
       end;
     end;
     while Picked.Count > MaxLines do
@@ -3297,7 +3304,10 @@ begin
   C.Font.Assign(Self.Font);
 
   Info := Rect(R.Left + 8, R.Top + 3, R.Left + InfoWidth, R.Bottom - 3);
-  Plot := Rect(Info.Right + 8, R.Top + 6, R.Right - 6, R.Bottom - 6);
+  // Сверху над столбиками — строка под подпись шкалы, чтобы высокие
+  // столбики не наезжали на неё
+  C.Font.Size := 8;
+  Plot := Rect(Info.Right + 8, R.Top + 4 + C.TextHeight('Ag'), R.Right - 6, R.Bottom - 6);
 
   // --- Левая колонка: что пингуем, текущее значение, сводка
   if FPingGraphIP = '' then
@@ -3388,7 +3398,7 @@ begin
   end;
   C.Pen.Style := psSolid;
   C.Font.Color := DimColor;
-  C.TextOut(Plot.Right - C.TextWidth(IntToStr(ScaleV) + ' мс') - 2, Plot.Top - 4,
+  C.TextOut(Plot.Right - C.TextWidth(IntToStr(ScaleV) + ' мс'), R.Top + 2,
     IntToStr(ScaleV) + ' мс');
 
   // --- Столбики: все накопленные замеры растянуты на всю ширину
