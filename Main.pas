@@ -277,6 +277,8 @@ type
     FFilterCountry: string;                     // '' — все страны, иначе точное совпадение с колонкой «Страна»
     FFavoritesOnly: Boolean;                    // True — в таблице показаны только избранные серверы
     FFavorites: TStringList;                    // Множество IP избранных серверов (Sorted, без дублей)
+    FRemovedServers: TStringList;               // IP серверов, удалённых пользователем: больше не показываются, даже если снова придут в выдаче (removed_servers.txt)
+    MenuRemoveServer: TMenuItem;                // «Удалить сервер» в контекстном меню (создаётся в FormCreate)
     FAutoUpdateEnabled: Boolean;                // Включено ли автообновление списка серверов по таймеру
     FAutoUpdateMinutes: Integer;                // Интервал автообновления, в минутах
     FAutoReconnectEnabled: Boolean;             // Переподключаться ли автоматически к другому серверу при обрыве связи
@@ -320,6 +322,10 @@ type
     procedure LoadFavorites;
     procedure SaveFavorites;
     function IsFavorite(const IP: string): Boolean;
+    function IsRemovedServer(const IP: string): Boolean;
+    procedure SaveRemovedServers;
+    procedure MenuRemoveServerClick(Sender: TObject);
+    procedure RestoreRemovedServersClick(Sender: TObject);
     procedure ToggleFavorite(const IP: string);
     function FindBestServerRow(out IP: string; out Port: Integer; const ExcludeIP: string = '';
       ExcludeIPs: TStrings = nil): Boolean;
@@ -513,6 +519,7 @@ const
   MinAutoUpdateMinutes = 5;
   MaxAutoUpdateMinutes = 1440; // сутки
   FavoritesFile = 'favorites.txt';  // список избранных IP, по одному в строке
+  RemovedServersFile = 'removed_servers.txt'; // IP серверов, удалённых пользователем, по одному в строке
   AllCountriesLabel = 'Все страны'; // пункт "без фильтра" в ComboCountry
   AutoStartRegKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   AutoStartValueName = 'MyVPNGate';
@@ -1922,6 +1929,23 @@ begin
 
   LoadFavorites;
 
+  // Удалённые пользователем серверы — тот же принцип, что у избранного
+  FRemovedServers := TStringList.Create;
+  FRemovedServers.Sorted := True;
+  FRemovedServers.Duplicates := dupIgnore;
+  try
+    if FileExists(ExtractFilePath(ParamStr(0)) + RemovedServersFile) then
+      FRemovedServers.LoadFromFile(ExtractFilePath(ParamStr(0)) + RemovedServersFile);
+  except
+  end;
+
+  // Пункт «Удалить сервер» — в конец контекстного меню таблицы
+  MenuRemoveServer := TMenuItem.Create(PopupMenu1);
+  MenuRemoveServer.Caption := 'Удалить сервер (больше не показывать)';
+  MenuRemoveServer.OnClick := MenuRemoveServerClick;
+  PopupMenu1.Items.Add(NewLine);
+  PopupMenu1.Items.Add(MenuRemoveServer);
+
   // Заголовки колонок
   StringGrid1.Cells[0, 0] := '№';
   UpdateSortHeaders; // задаёт IP/Порт/Страна/Пинг/Скорость (колонки 1-5, сортируемые кликом по шапке)
@@ -1982,7 +2006,7 @@ begin
       begin
         if Trim(SL[i]) = '' then Continue;
         Columns.DelimitedText := SL[i];
-        if Columns.Count >= 7 then
+        if (Columns.Count >= 7) and not IsRemovedServer(Columns[0]) then
           FMasterList.Add(SL[i]);
       end;
     finally
@@ -2017,6 +2041,7 @@ begin
   FServerProtocols.Free;
   FMasterList.Free;
   FFavorites.Free;
+  FRemovedServers.Free;
   FCascadeAttemptIPs.Free;
   FCascadeResults.Free;
   FCheckQueue.Free;
@@ -2193,7 +2218,7 @@ var
   ChkEnabled, ChkAutoStart, ChkAutoReconnect: TCheckBox;
   LblMinutes, LblPingHost, LblPingSeconds, LblKeepHours: TLabel;
   EditMinutes, EditPingHost, EditPingSeconds, EditKeepHours: TEdit;
-  BtnOK, BtnCancel: TButton;
+  BtnOK, BtnCancel, BtnRestore: TButton;
   Minutes, PingSeconds, KeepHours: Integer;
 begin
   Dlg := TForm.Create(Self);
@@ -2273,6 +2298,19 @@ begin
     EditKeepHours.NumbersOnly := True;
     EditKeepHours.MaxLength := 3;
     EditKeepHours.Text := IntToStr(FKeepServersHours);
+
+    // Удалённые серверы (см. MenuRemoveServerClick) — вернуть их можно отсюда
+    BtnRestore := TButton.Create(Dlg);
+    BtnRestore.Parent := Dlg;
+    BtnRestore.SetBounds(16, Dlg.ClientHeight - 40, 160, 28);
+    if FRemovedServers.Count > 0 then
+      BtnRestore.Caption := Format('Вернуть удалённые (%d)', [FRemovedServers.Count])
+    else
+    begin
+      BtnRestore.Caption := 'Удалённых серверов нет';
+      BtnRestore.Enabled := False;
+    end;
+    BtnRestore.OnClick := RestoreRemovedServersClick;
 
     BtnOK := TButton.Create(Dlg);
     BtnOK.Parent := Dlg;
@@ -2404,6 +2442,7 @@ begin
     begin
       Cols := Fresh[i].Split([',']);
       if (Length(Cols) < 7) or FreshIPs.ContainsKey(Cols[0]) then Continue;
+      if IsRemovedServer(Cols[0]) then Continue; // удалён пользователем — даже если снова пришёл в выдаче
       FreshIPs.Add(Cols[0], True);
       // Статус проверки сохраняем от прежней записи — иначе после каждого
       // обновления пришлось бы заново проверять весь накопленный список
@@ -2631,6 +2670,67 @@ begin
     FFavorites.SaveToFile(ExtractFilePath(ParamStr(0)) + FavoritesFile);
   except
     // Не критично, если не удалось сохранить на диск
+  end;
+end;
+
+function TForm1.IsRemovedServer(const IP: string): Boolean;
+begin
+  Result := Assigned(FRemovedServers) and (FRemovedServers.IndexOf(IP) >= 0);
+end;
+
+procedure TForm1.SaveRemovedServers;
+begin
+  try
+    FRemovedServers.SaveToFile(ExtractFilePath(ParamStr(0)) + RemovedServersFile);
+  except
+  end;
+end;
+
+// Удаляет сервер из списка и запоминает его IP: при следующих обновлениях
+// он не вернётся, даже если VPN Gate снова пришлёт его в выдаче. Нужно для
+// серверов, которые подключаются, но через них ничего не открывается, — в
+// «Быстром подключении» они иначе раз за разом оказывались бы первыми.
+// Вернуть удалённые серверы можно в «Настройках».
+procedure TForm1.MenuRemoveServerClick(Sender: TObject);
+var
+  IP: string;
+  i: Integer;
+begin
+  if (FContextRow <= 0) or (FContextRow >= StringGrid1.RowCount) then Exit;
+  IP := Trim(StringGrid1.Cells[1, FContextRow]);
+  if IP = '' then Exit;
+
+  if MessageDlg('Удалить сервер ' + IP + ' (' + StringGrid1.Cells[3, FContextRow] + ') из списка? ' +
+       'Он больше не будет показываться, даже если снова придёт при обновлении. ' +
+       'Вернуть удалённые серверы можно в «Настройках».',
+       mtConfirmation, [mbYes, mbNo], 0) <> mrYes then Exit;
+
+  // Если VPN поднят именно к этому серверу — сначала отключаемся
+  if IP = FConnectedServerIP then
+    MenuDisconnectSoftEtherClick(nil);
+
+  FRemovedServers.Add(IP);
+  SaveRemovedServers;
+  for i := FMasterList.Count - 1 downto 0 do
+    if Copy(FMasterList[i], 1, Length(IP) + 1) = IP + ',' then
+      FMasterList.Delete(i);
+  SaveListToFile;
+  PopulateCountryCombo;
+  RebuildGridFromMaster;
+end;
+
+procedure TForm1.RestoreRemovedServersClick(Sender: TObject);
+begin
+  if FRemovedServers.Count = 0 then Exit;
+  if MessageDlg(Format('Вернуть удалённые серверы (%d)? Они снова появятся в списке ' +
+       'при следующем «Обновить», если VPN Gate их пришлёт.', [FRemovedServers.Count]),
+       mtConfirmation, [mbYes, mbNo], 0) <> mrYes then Exit;
+  FRemovedServers.Clear;
+  SaveRemovedServers;
+  if Sender is TButton then
+  begin
+    TButton(Sender).Caption := 'Удалённых серверов нет';
+    TButton(Sender).Enabled := False;
   end;
 end;
 
@@ -2991,6 +3091,7 @@ begin
     MenuConnectSstp.Enabled := HasRow;
 
     MenuToggleFavorite.Enabled := HasRow;
+    MenuRemoveServer.Enabled := HasRow;
     if HasRow and IsFavorite(Trim(StringGrid1.Cells[1, ARow])) then
       MenuToggleFavorite.Caption := 'Убрать из избранного'
     else
