@@ -394,17 +394,41 @@ begin
   end;
 end;
 
+// Консольные утилиты Windows (ping, rasdial) пишут в OEM-кодировке (cp866 у
+// русской Windows), а RunProcessCapture читает вывод как ANSI (cp1251) —
+// русский текст превращался в кракозябры. Возвращаем исходные байты и
+// декодируем их правильно.
+function OemToString(const AnsiDecoded: string): string;
+var
+  Oem: TEncoding;
+begin
+  Result := AnsiDecoded;
+  try
+    Oem := TEncoding.GetEncoding(GetOEMCP);
+    try
+      Result := Oem.GetString(TEncoding.ANSI.GetBytes(AnsiDecoded));
+    finally
+      Oem.Free;
+    end;
+  except
+  end;
+end;
+
 // Достаёт число миллисекунд из вывода ping.exe — только для отображения
 // (само определение "жив/не жив" опирается на код завершения ping.exe, а не
 // на разбор текста). Понимает и английскую ("time=23ms"/"time<1ms"), и
 // русскую ("время=23мс"/"время<1мс") локаль Windows; если формат не узнан —
 // просто возвращает '-', не мешая остальной логике.
-function ExtractPingMs(const Output: string): string;
+function ExtractPingMs(const RawOutput: string): string;
 var
-  Lower: string;
+  Output, Lower: string;
   Pos1, Skip, Start, Len: Integer;
 begin
   Result := '-';
+  // ping.exe пишет в OEM-кодировке: прочитанное как ANSI "время=" на русской
+  // Windows не совпадало ни с одним образцом, и каждый ответ считался
+  // потерянным. Английский вывод от перекодировки не меняется.
+  Output := OemToString(RawOutput);
   Lower := LowerCase(Output);
 
   Pos1 := Pos('time=', Lower);
@@ -1197,26 +1221,6 @@ end;
 // Расшифровка кода завершения rasdial.exe (это код ошибки RAS Windows).
 // Сам текст ответа rasdial — в OEM-кодировке консоли и на языке Windows,
 // поэтому полагаемся на код, а не на текст.
-// Консольные утилиты Windows (rasdial) пишут в OEM-кодировке (cp866 у
-// русской Windows), а RunProcessCapture читает вывод как ANSI (cp1251) —
-// русский текст превращался в кракозябры. Возвращаем исходные байты и
-// декодируем их правильно.
-function OemToString(const AnsiDecoded: string): string;
-var
-  Oem: TEncoding;
-begin
-  Result := AnsiDecoded;
-  try
-    Oem := TEncoding.GetEncoding(GetOEMCP);
-    try
-      Result := Oem.GetString(TEncoding.ANSI.GetBytes(AnsiDecoded));
-    finally
-      Oem.Free;
-    end;
-  except
-  end;
-end;
-
 function DescribeRasError(Code: DWORD): string;
 begin
   case Code of
@@ -3247,47 +3251,62 @@ begin
     Round(GetBValue(RA) + (GetBValue(RB) - GetBValue(RA)) * Ratio));
 end;
 
+// Цвет замера по качеству связи: зелёный — хорошо, жёлтый — терпимо,
+// красный — плохо. Пороги подобраны для VPN-серверов в Азии/Европе.
+function PingQualityColor(Ms: Integer): TColor;
+begin
+  if Ms < 0 then
+    Result := RGB(220, 60, 60)        // нет ответа
+  else if Ms < 150 then
+    Result := RGB(70, 190, 110)       // хорошо
+  else if Ms < 300 then
+    Result := RGB(230, 180, 60)       // терпимо
+  else
+    Result := RGB(235, 110, 60);      // плохо
+end;
+
+// График пинга: слева — крупно текущее значение (цветом по качеству) и
+// сводка, справа — столбики замеров (новые справа), высота — пинг, цвет —
+// качество; потерянный ответ — красный столбик во всю высоту.
 procedure TForm1.PingGraphPaint(Sender: TObject);
 const
-  TitleHeight = 18;
+  InfoWidth = 150; // ширина левой колонки с цифрами
+  Gap = 1;         // промежуток между столбиками, пикселей
+  QualityLines: array[0..1] of Integer = (150, 300); // границы цветов в PingQualityColor
 var
   C: TCanvas;
-  R, Plot: TRect;
-  BgColor, TextColor, GridColor, LineColor, LossColor: TColor;
-  i, V, X, Y, MaxV, Sum, Count, Lost, Last: Integer;
-  Step: Double;
-  PenDown: Boolean;
-  Title, LastText: string;
+  R, Info, Plot, Bar: TRect;
+  BgColor, TextColor, DimColor, GridColor: TColor;
+  i, V, MaxV, Sum, Count, Lost, Last, Avg, ScaleV, LineY: Integer;
+  BarW: Double;
+  TargetLabel, BigText, Summary: string;
 begin
   C := FPingGraph.Canvas;
   R := FPingGraph.ClientRect;
 
-  // Цвета — из текущего стиля VCL (Carbon или любого другого), чтобы график
-  // не выглядел чужеродным
   BgColor := StyleServices.GetSystemColor(clWindow);
   TextColor := StyleServices.GetSystemColor(clWindowText);
-  GridColor := MixColors(BgColor, TextColor, 0.18);
-  LineColor := RGB(60, 200, 120);
-  LossColor := RGB(230, 80, 70);
+  DimColor := MixColors(BgColor, TextColor, 0.55);
+  GridColor := MixColors(BgColor, TextColor, 0.15);
 
   C.Brush.Style := bsSolid;
   C.Brush.Color := BgColor;
   C.Pen.Color := GridColor;
   C.Pen.Width := 1;
   C.Rectangle(R);
-
   C.Font.Assign(Self.Font);
-  C.Font.Size := 8;
-  C.Font.Color := TextColor;
-  C.Brush.Style := bsClear;
 
-  if FPingHistory.Count = 0 then
-  begin
-    C.TextOut(R.Left + 6, R.Top + 4, 'Пинг: ждём первый замер...');
-    Exit;
-  end;
+  Info := Rect(R.Left + 8, R.Top + 3, R.Left + InfoWidth, R.Bottom - 3);
+  Plot := Rect(Info.Right + 8, R.Top + 6, R.Right - 6, R.Bottom - 6);
 
-  // Сводка за видимый период
+  // --- Левая колонка: что пингуем, текущее значение, сводка
+  if FPingGraphIP = '' then
+    TargetLabel := 'Пинг'
+  else if FPingGraphIP = FConnectedServerIP then
+    TargetLabel := 'Пинг через VPN'
+  else
+    TargetLabel := 'Пинг интернета';
+
   MaxV := 0;
   Sum := 0;
   Count := 0;
@@ -3304,80 +3323,105 @@ begin
       if V > MaxV then MaxV := V;
     end;
   end;
+
+  C.Brush.Style := bsClear;
+  C.Font.Size := 8;
+  C.Font.Style := [];
+  C.Font.Color := DimColor;
+  C.TextOut(Info.Left, Info.Top, TargetLabel);
+
+  if FPingHistory.Count = 0 then
+  begin
+    C.Font.Size := 14;
+    C.Font.Style := [fsBold];
+    C.TextOut(Info.Left, Info.Top + 14, '...');
+    Exit;
+  end;
+
   Last := FPingHistory[FPingHistory.Count - 1];
   if Last < 0 then
-    LastText := 'нет ответа'
+    BigText := 'нет ответа'
   else
-    LastText := IntToStr(Last) + ' мс';
+    BigText := IntToStr(Last) + ' мс';
+  C.Font.Size := 14;
+  C.Font.Style := [fsBold];
+  C.Font.Color := PingQualityColor(Last);
+  C.TextOut(Info.Left, Info.Top + 13, BigText);
 
-  if FPingGraphIP = FConnectedServerIP then
-    Title := 'Пинг VPN ' + FPingGraphIP + ': ' + LastText
-  else
-    Title := 'Пинг ' + FPingGraphIP + ' (без VPN): ' + LastText;
   if Count > 0 then
-    Title := Title + Format('   ср. %d   макс. %d', [Round(Sum / Count), MaxV]);
-  Title := Title + Format('   потери %d%%', [Round(Lost * 100 / FPingHistory.Count)]);
-  C.TextOut(R.Left + 6, R.Top + 3, Title);
-
-  Plot := Rect(R.Left + 6, R.Top + TitleHeight + 2, R.Right - 6, R.Bottom - 4);
-  if (Plot.Width < 10) or (Plot.Height < 10) then Exit;
-
-  // Масштаб по вертикали — до «круглого» значения с запасом сверху, но не
-  // меньше 50 мс, чтобы пинг в 5–10 мс не выглядел как скачки до потолка
-  MaxV := ((Round(MaxV * 1.15) div 50) + 1) * 50;
-  if MaxV < 50 then MaxV := 50;
-
-  // Сетка: середина и подпись верхней границы шкалы
-  C.Pen.Color := GridColor;
-  C.Pen.Style := psDot;
-  C.MoveTo(Plot.Left, Plot.Top + Plot.Height div 2);
-  C.LineTo(Plot.Right, Plot.Top + Plot.Height div 2);
-  C.Pen.Style := psSolid;
-  C.Font.Color := MixColors(BgColor, TextColor, 0.55);
-  C.TextOut(Plot.Right - C.TextWidth(IntToStr(MaxV) + ' мс'), Plot.Top - 1, IntToStr(MaxV) + ' мс');
-
-  // Сколько бы замеров ни накопилось, они растягиваются на всю ширину:
-  // первый — у левого края, последний (новый) — у правого. Потерянный ответ —
-  // красная черта во всю высоту и разрыв линии.
-  if FPingHistory.Count > 1 then
-    Step := Plot.Width / (FPingHistory.Count - 1)
+    Avg := Round(Sum / Count)
   else
-    Step := 0;
-  PenDown := False;
+    Avg := -1;
+  if Avg >= 0 then
+    Summary := Format('ср. %d   потери %d%%', [Avg, Round(Lost * 100 / FPingHistory.Count)])
+  else
+    Summary := Format('потери %d%%', [Round(Lost * 100 / FPingHistory.Count)]);
+  C.Font.Size := 8;
+  C.Font.Style := [];
+  C.Font.Color := DimColor;
+  C.TextOut(Info.Left, Info.Bottom - C.TextHeight('Ag'), Summary);
+
+  // Подсказка с адресом — сам адрес в колонке не помещается красиво
+  FPingGraph.Hint := Format('%s: %s, замер раз в %d с (адрес без VPN и интервал — в «Настройках»)',
+    [TargetLabel, FPingGraphIP, FPingGraphSeconds]);
+
+  if (Plot.Width < 20) or (Plot.Height < 10) then Exit;
+
+  // --- Шкала: «круглый» верх с запасом, не меньше 100 мс, чтобы обычные
+  // колебания в 5–10 мс не выглядели как скачки до потолка
+  ScaleV := ((Round(MaxV * 1.15) div 100) + 1) * 100;
+  if ScaleV < 100 then ScaleV := 100;
+
+  // Опорные линии 150 и 300 мс (границы цветов), если они в пределах шкалы,
+  // и подпись верхнего значения шкалы
+  C.Pen.Style := psDot;
+  C.Pen.Color := GridColor;
+  for i := 0 to High(QualityLines) do
+  begin
+    V := QualityLines[i];
+    if V < ScaleV then
+    begin
+      LineY := Plot.Bottom - Round(V / ScaleV * Plot.Height);
+      C.MoveTo(Plot.Left, LineY);
+      C.LineTo(Plot.Right, LineY);
+    end;
+  end;
+  C.Pen.Style := psSolid;
+  C.Font.Color := DimColor;
+  C.TextOut(Plot.Right - C.TextWidth(IntToStr(ScaleV) + ' мс') - 2, Plot.Top - 4,
+    IntToStr(ScaleV) + ' мс');
+
+  // --- Столбики: все накопленные замеры растянуты на всю ширину
+  BarW := Plot.Width / FPingHistory.Count;
+  C.Pen.Style := psClear;
   for i := 0 to FPingHistory.Count - 1 do
   begin
-    X := Plot.Left + Round(i * Step);
     V := FPingHistory[i];
+    Bar.Left := Plot.Left + Round(i * BarW);
+    Bar.Right := Plot.Left + Round((i + 1) * BarW);
+    if Bar.Right - Bar.Left > 3 then
+      Dec(Bar.Right, Gap); // промежуток только если столбики не совсем тонкие
+    if Bar.Right <= Bar.Left then
+      Bar.Right := Bar.Left + 1;
+    Bar.Bottom := Plot.Bottom;
     if V < 0 then
     begin
-      C.Pen.Color := LossColor;
-      C.Pen.Width := 1;
-      C.MoveTo(X, Plot.Top);
-      C.LineTo(X, Plot.Bottom);
-      PenDown := False;
-      Continue;
-    end;
-
-    if V > MaxV then V := MaxV;
-    Y := Plot.Bottom - Round(V / MaxV * Plot.Height);
-    C.Pen.Color := LineColor;
-    C.Pen.Width := 2;
-    if FPingHistory.Count = 1 then
-    begin
-      // Пока замер всего один — горизонтальная линия через весь график
-      C.MoveTo(Plot.Left, Y);
-      C.LineTo(Plot.Right, Y);
+      // Потеря — во всю высоту, но приглушённо, чтобы не забивала остальное
+      Bar.Top := Plot.Top;
+      C.Brush.Color := MixColors(BgColor, PingQualityColor(-1), 0.6);
     end
-    else if PenDown then
-      C.LineTo(X, Y)
     else
     begin
-      C.MoveTo(X, Y);
-      C.Pixels[X, Y] := LineColor; // одиночная точка, если соседей нет
+      if V > ScaleV then V := ScaleV;
+      Bar.Top := Plot.Bottom - Round(V / ScaleV * Plot.Height);
+      if Plot.Bottom - Bar.Top < 2 then
+        Bar.Top := Plot.Bottom - 2; // даже пинг около 0 мс виден как полоска
+      C.Brush.Color := PingQualityColor(V);
     end;
-    PenDown := True;
+    C.Brush.Style := bsSolid;
+    C.FillRect(Bar);
   end;
-  C.Pen.Width := 1;
+  C.Pen.Style := psSolid;
 end;
 
 // Настраивает таймер замеров для графика по текущим настройкам. График
