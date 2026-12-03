@@ -10,7 +10,7 @@ uses
   System.Net.URLClient, System.Net.HttpClient, System.Net.HttpClientComponent,
   Vcl.ComCtrls, System.ImageList, Vcl.ImgList, Vcl.Menus,
   System.Generics.Collections, System.IOUtils, Winapi.ShellAPI, System.IniFiles,
-  System.Win.Registry, System.JSON, Vcl.Imaging.pngimage, Vcl.Themes, System.DateUtils;
+  System.Win.Registry, System.JSON, Vcl.Imaging.pngimage, Vcl.Themes, System.DateUtils, System.UITypes, System.Types;
 
 type
   TForm1 = class; // Предварительное объявление
