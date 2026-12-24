@@ -369,7 +369,7 @@ const
   // одновременно создавать на GitHub релиз с тегом вида "v1.2.0" (см.
   // TAppUpdateCheckThread): у выложенного .exe и у тега должна быть одна
   // и та же версия, иначе проверка обновлений будет врать.
-  AppVersion = '1.2.0';
+  AppVersion = '1.3.0';
   GitHubRepoOwner = 'babamurad';
   GitHubRepoName = 'MyVPNGate';
 
