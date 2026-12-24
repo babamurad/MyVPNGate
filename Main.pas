@@ -268,6 +268,8 @@ type
     FQuickButton: TButton;                      // «Быстрое подключение» / «Остановить перебор» / «Отключить VPN» в верхней панели
     FCheckQueue: TStringList;                   // Очередь проверок доступности: "IP|порт|U" (U — UDP); см. PumpCheckQueue
     FRunningChecks: Integer;                    // Сколько проверок идёт сейчас
+    FCheckTotal, FCheckDone, FCheckWorking: Integer; // Прогресс текущей серии проверок (для полосы прогресса)
+    LblProgress: TLabel;                        // Подпись рядом с ProgressBar1: что сейчас происходит
     FContextRow: Integer;                      // Строка, по которой кликнули правой кнопкой (для контекстного меню)
     FSortColumn: Integer;                      // Текущая колонка сортировки (-1 — нет)
     FSortAscending: Boolean;                   // Направление текущей сортировки
@@ -304,7 +306,9 @@ type
     procedure PumpCheckQueue;
     procedure UpdateQuickButton;
     procedure QuickButtonClick(Sender: TObject);
-    procedure CheckFinished;
+    procedure CheckFinished(Working: Boolean);
+    procedure UpdateCheckProgress;
+    procedure StopChecks;
     procedure MergeFreshServers(Fresh: TStrings);
     procedure LoadHostNames;
     procedure SaveHostNames;
@@ -1794,7 +1798,7 @@ begin
     end;
 
   // Освобождаем место в очереди проверок (см. TForm1.PumpCheckQueue)
-  FForm.CheckFinished;
+  FForm.CheckFinished(FStatus = 'Работает!');
 end;
 
 procedure TTCPCheckThread.Execute;
@@ -1927,6 +1931,17 @@ begin
   FCascadeResults := TStringList.Create;
   FCheckQueue := TStringList.Create;
   FRunningChecks := 0;
+
+  // Полоса прогресса и подпись к ней — под кнопками, слева от графика пинга.
+  // Общие для «Обновить» (бегущая полоса, пока идёт загрузка) и «Проверить
+  // серверы» (сколько проверено из скольких).
+  ProgressBar1.SetBounds(16, 60, 160, 16);
+  ProgressBar1.Visible := False;
+  LblProgress := TLabel.Create(Self);
+  LblProgress.Parent := Panel1;
+  LblProgress.SetBounds(186, 60, 285, 16);
+  LblProgress.AutoSize := False;
+  LblProgress.Caption := '';
 
   LoadFavorites;
 
@@ -2123,15 +2138,13 @@ begin
   // отложенный фильтром полный список будет потерян, а в таблице так и
   // останутся только отфильтрованные строки, как будто остальные исчезли.
 
-  // Прячем кнопку, чтобы исключить повторные нажатия
-  Button1.Visible := False;
-
-  // Показываем прогресс-бар ровно на месте кнопки
-  ProgressBar1.Left := Button1.Left;
-  ProgressBar1.Top := Button1.Top;
-  ProgressBar1.Width := Button1.Width;
-  ProgressBar1.Height := Button1.Height;
+  // Кнопка остаётся на месте, но недоступна (исключает повторные нажатия);
+  // под кнопками — бегущая полоса и подпись, что происходит. Раньше полоса
+  // появлялась вместо самой кнопки, и было непонятно, что это и долго ли ждать.
+  Button1.Enabled := False;
+  ProgressBar1.Style := pbstMarquee;
   ProgressBar1.Visible := True;
+  LblProgress.Caption := 'Загрузка списка серверов с vpngate.net...';
 
   // Запускаем фоновую загрузку
   TUpdateThread.Create(Self, AIsAuto);
@@ -2142,7 +2155,7 @@ procedure TForm1.UpdateTimerTimer(Sender: TObject);
 begin
   // Если обновление уже идёт (например, только что нажали «Обновить»
   // вручную) — пропускаем это срабатывание, следующее будет через интервал
-  if not Button1.Visible then Exit;
+  if not Button1.Enabled then Exit;
   StartServerListUpdate(True);
 end;
 
@@ -2234,7 +2247,7 @@ var
   EditMinutes, EditPingHost, EditPingSeconds, EditKeepHours: TEdit;
   BtnOK, BtnCancel, BtnRestore: TButton;
   Minutes, PingSeconds, KeepHours, i: Integer;
-  LblSkip: TLabel;
+  LblSkip, LblKeepHint: TLabel;
   ListSkip: TCheckListBox;
   Countries: TStringList;
   Cols: TArray<string>;
@@ -2245,12 +2258,12 @@ begin
     Dlg.BorderStyle := bsDialog;
     Dlg.Position := poOwnerFormCenter;
     Dlg.Font := Self.Font;
-    Dlg.ClientWidth := 600;
+    Dlg.ClientWidth := 640;
     Dlg.ClientHeight := 356;
 
     ChkEnabled := TCheckBox.Create(Dlg);
     ChkEnabled.Parent := Dlg;
-    ChkEnabled.SetBounds(16, 16, 320, 20);
+    ChkEnabled.SetBounds(16, 16, 360, 20);
     ChkEnabled.Caption := 'Автоматически обновлять список серверов';
     ChkEnabled.Checked := FAutoUpdateEnabled;
 
@@ -2269,13 +2282,13 @@ begin
 
     ChkAutoStart := TCheckBox.Create(Dlg);
     ChkAutoStart.Parent := Dlg;
-    ChkAutoStart.SetBounds(16, 108, 320, 20);
+    ChkAutoStart.SetBounds(16, 108, 360, 20);
     ChkAutoStart.Caption := 'Запускать вместе с Windows (свёрнуто в трей)';
     ChkAutoStart.Checked := IsAutoStartEnabled;
 
     ChkAutoReconnect := TCheckBox.Create(Dlg);
     ChkAutoReconnect.Parent := Dlg;
-    ChkAutoReconnect.SetBounds(16, 144, 320, 20);
+    ChkAutoReconnect.SetBounds(16, 144, 360, 20);
     ChkAutoReconnect.Caption := 'Переподключаться к другому серверу при обрыве связи';
     ChkAutoReconnect.Checked := FAutoReconnectEnabled;
 
@@ -2306,9 +2319,8 @@ begin
     // Накопление серверов из разных обновлений
     LblKeepHours := TLabel.Create(Dlg);
     LblKeepHours.Parent := Dlg;
-    LblKeepHours.SetBounds(16, 236, 330, 16);
-    LblKeepHours.Caption := Format('Хранить серверы из прошлых обновлений, часов (0–%d, 0 — не хранить):',
-      [MaxKeepServersHours]);
+    LblKeepHours.SetBounds(16, 236, 360, 16);
+    LblKeepHours.Caption := 'Хранить серверы из прошлых обновлений, часов:';
 
     EditKeepHours := TEdit.Create(Dlg);
     EditKeepHours.Parent := Dlg;
@@ -2317,18 +2329,25 @@ begin
     EditKeepHours.MaxLength := 3;
     EditKeepHours.Text := IntToStr(FKeepServersHours);
 
+    LblKeepHint := TLabel.Create(Dlg);
+    LblKeepHint.Parent := Dlg;
+    LblKeepHint.SetBounds(86, 260, 290, 16);
+    LblKeepHint.Caption := Format('0 — не хранить, максимум %d (неделя)', [MaxKeepServersHours]);
+
     // Страны, которые «Быстрое подключение» пропускает: все страны из
     // текущего списка плюс уже отмеченные (даже если их серверов сейчас нет)
     LblSkip := TLabel.Create(Dlg);
     LblSkip.Parent := Dlg;
-    LblSkip.SetBounds(376, 16, 210, 32);
-    LblSkip.WordWrap := True;
+    LblSkip.SetBounds(392, 16, 232, 16);
     LblSkip.AutoSize := False;
-    LblSkip.Caption := 'Пропускать при быстром подключении и автопереподключении:';
+    LblSkip.Caption := 'Пропускать при быстром подключении:';
+    LblSkip.Hint := 'Отмеченные страны не выбираются «Быстрым подключением» и автопереподключением';
+    LblSkip.ShowHint := True;
 
     ListSkip := TCheckListBox.Create(Dlg);
     ListSkip.Parent := Dlg;
-    ListSkip.SetBounds(376, 52, 208, Dlg.ClientHeight - 52 - 56);
+    ListSkip.SetBounds(392, 40, 232, Dlg.ClientHeight - 40 - 56);
+    ListSkip.ScrollWidth := 340; // длинные названия вроде "Croatia (LOCAL Name: Hrvatska)"
     Countries := TStringList.Create;
     try
       Countries.Sorted := True;
@@ -2433,33 +2452,117 @@ procedure TForm1.StartCheckForRow(ARow: Integer);
 var
   Job: string;
 begin
-  StringGrid1.Cells[7, ARow] := 'Проверка...';
+  // «В очереди» — ещё ждёт; «Проверка...» — проверяется прямо сейчас (см. PumpCheckQueue)
+  StringGrid1.Cells[7, ARow] := 'В очереди';
   Job := Trim(StringGrid1.Cells[1, ARow]) + '|' + IntToStr(StrToIntDef(StringGrid1.Cells[2, ARow], 443));
   if SameText(Trim(StringGrid1.Cells[6, ARow]), 'UDP') then
     Job := Job + '|U';
   FCheckQueue.Add(Job);
+  Inc(FCheckTotal);
   PumpCheckQueue;
+  UpdateCheckProgress;
 end;
 
 procedure TForm1.PumpCheckQueue;
 var
   Parts: TArray<string>;
+  R: Integer;
 begin
   while (FRunningChecks < MaxParallelChecks) and (FCheckQueue.Count > 0) do
   begin
     Parts := FCheckQueue[0].Split(['|']);
     FCheckQueue.Delete(0);
     Inc(FRunningChecks);
+    // Отмечаем в таблице, какие серверы проверяются именно сейчас
+    for R := 1 to StringGrid1.RowCount - 1 do
+      if Trim(StringGrid1.Cells[1, R]) = Parts[0] then
+      begin
+        StringGrid1.Cells[7, R] := 'Проверка...';
+        Break;
+      end;
     TTCPCheckThread.Create(Self, -1, Parts[0], StrToIntDef(Parts[1], 443),
       (Length(Parts) > 2) and (Parts[2] = 'U'));
   end;
 end;
 
-procedure TForm1.CheckFinished;
+procedure TForm1.CheckFinished(Working: Boolean);
 begin
   if FRunningChecks > 0 then
     Dec(FRunningChecks);
+  if FCheckDone < FCheckTotal then
+  begin
+    Inc(FCheckDone);
+    if Working then Inc(FCheckWorking);
+  end;
   PumpCheckQueue;
+  UpdateCheckProgress;
+end;
+
+// Полоса прогресса и подпись для текущей серии проверок; по окончании —
+// итог. Пока идёт загрузка списка («Обновить»), полоса занята ею.
+procedure TForm1.UpdateCheckProgress;
+begin
+  if FCheckTotal = 0 then Exit;
+  if FCheckDone < FCheckTotal then
+  begin
+    if Button1.Enabled then
+    begin
+      ProgressBar1.Style := pbstNormal;
+      ProgressBar1.Max := FCheckTotal;
+      ProgressBar1.Position := FCheckDone;
+      ProgressBar1.Visible := True;
+      // Какие именно серверы проверяются сейчас — видно в таблице («Проверка...»)
+      LblProgress.Caption := Format('Проверено %d из %d, рабочих %d',
+        [FCheckDone, FCheckTotal, FCheckWorking]);
+    end;
+    Button2.Caption := 'Остановить проверку';
+  end
+  else
+  begin
+    if Button1.Enabled then
+      ProgressBar1.Visible := False;
+    LblProgress.Caption := Format('Проверка завершена: рабочих %d из %d', [FCheckWorking, FCheckTotal]);
+    Button2.Caption := 'Проверить серверы';
+    FCheckTotal := 0;
+    FCheckDone := 0;
+    FCheckWorking := 0;
+  end;
+end;
+
+// Останавливает серию проверок: ещё не начатые убираются из очереди (их
+// статус в таблице возвращается к прежнему), уже идущие доработают сами
+procedure TForm1.StopChecks;
+var
+  i, R: Integer;
+  IP: string;
+  Cols: TArray<string>;
+begin
+  for i := 0 to FCheckQueue.Count - 1 do
+  begin
+    IP := FCheckQueue[i].Split(['|'])[0];
+    for R := 1 to StringGrid1.RowCount - 1 do
+      if Trim(StringGrid1.Cells[1, R]) = IP then
+      begin
+        StringGrid1.Cells[7, R] := 'Ожидание';
+        Break;
+      end;
+  end;
+  // Прежний статус — из FMasterList (там «В очереди» не записывается)
+  for R := 1 to StringGrid1.RowCount - 1 do
+    if StringGrid1.Cells[7, R] = 'Ожидание' then
+      for i := 0 to FMasterList.Count - 1 do
+      begin
+        Cols := FMasterList[i].Split([',']);
+        if (Length(Cols) >= 7) and (Cols[0] = Trim(StringGrid1.Cells[1, R])) then
+        begin
+          StringGrid1.Cells[7, R] := Cols[6];
+          Break;
+        end;
+      end;
+  FCheckQueue.Clear;
+  // Остаток серии — только уже запущенные проверки
+  FCheckTotal := FCheckDone + FRunningChecks;
+  UpdateCheckProgress;
 end;
 
 // Объединяет свежую выдачу VPN Gate с уже накопленным списком. Каждая строка
@@ -2528,10 +2631,16 @@ begin
   end;
 end;
 
+// Во время проверки та же кнопка останавливает её
 procedure TForm1.Button2Click(Sender: TObject);
 var
   i: Integer;
 begin
+  if FCheckDone < FCheckTotal then
+  begin
+    StopChecks;
+    Exit;
+  end;
   for i := 1 to StringGrid1.RowCount - 1 do
   begin
     if Trim(StringGrid1.Cells[1, i]) <> '' then
@@ -2950,6 +3059,8 @@ begin
       StringGrid1.Canvas.Font.Color := $005555FF
     else if StringGrid1.Cells[ACol, ARow] = 'Проверка...' then
       StringGrid1.Canvas.Font.Color := $0033CCFF
+    else if StringGrid1.Cells[ACol, ARow] = 'В очереди' then
+      StringGrid1.Canvas.Font.Color := clGray
     else
       StringGrid1.Canvas.Font.Color := clSilver;
     StringGrid1.Canvas.Font.Style := [fsBold];
@@ -4465,9 +4576,16 @@ var
   Pair: TPair<string, string>;
   ProtoPair: TPair<string, Integer>;
 begin
-  // Возвращаем кнопку на место и скрываем прогресс-бар
+  // Возвращаем кнопку и убираем бегущую полосу (если параллельно идёт
+  // проверка серверов — полоса вернётся к её прогрессу)
   FForm.ProgressBar1.Visible := False;
-  FForm.Button1.Visible := True;
+  FForm.ProgressBar1.Style := pbstNormal;
+  FForm.Button1.Enabled := True;
+  if FSuccess then
+    FForm.LblProgress.Caption := Format('Список обновлён: %d серверов', [FTempServers.Count])
+  else
+    FForm.LblProgress.Caption := 'Не удалось загрузить список серверов';
+  FForm.UpdateCheckProgress;
 
   if not FSuccess then
   begin
@@ -4512,6 +4630,9 @@ begin
   FForm.RebuildGridFromMaster; // сама вызывает UpdateSortHeaders/UpdateStats
 
   FForm.SaveListToFile;
+
+  FForm.LblProgress.Caption := Format('Список обновлён: получено %d, всего %d',
+    [FTempServers.Count, FForm.FMasterList.Count]);
 
   // Отмечаем момент успешного обновления — и на экране, и на диске, чтобы
   // при следующем запуске программы было видно, насколько свежий список
